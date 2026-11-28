@@ -17,6 +17,7 @@ import type {
   PendingFollowUp,
   PendingSendBack,
   PrivateDraft,
+  QueuedTurnEntry,
   QuietQueueItem,
 } from './types.ts';
 
@@ -33,6 +34,8 @@ interface BridgeStateFile {
   pendingCards?: Array<[string, PendingCard]>;
   pendingSendBacks?: Array<[string, PendingSendBack]>;
   deliveredOmbIds?: string[];
+  deliveredMedia?: string[];
+  queuedByThread?: Array<[string, QueuedTurnEntry[]]>;
   externalThreadIds?: string[];
   chatThreads?: Array<[string, ChatThreadEntry]>;
   selfThreads?: Array<[string, BridgeFocus]>;
@@ -117,6 +120,18 @@ export function loadBridgeState(bridge: OpenMausBotBridge): void {
     }
     if (Array.isArray(raw?.deliveredOmbIds)) {
       for (const id of raw.deliveredOmbIds.slice(-200)) rememberBounded(bridge.deliveredOmbIds, id);
+    }
+    if (Array.isArray(raw?.deliveredMedia)) {
+      for (const mk of raw.deliveredMedia.slice(-200)) rememberBounded(bridge.deliveredMedia, mk);
+    }
+    if (Array.isArray(raw?.queuedByThread)) {
+      const qTtl = Number(bridge.queueTtlMs) || 0;
+      const qNow = bridge.now();
+      for (const [tid, list] of raw.queuedByThread.slice(-50)) {
+        if (!tid || !Array.isArray(list)) continue;
+        const kept = list.filter((q) => q?.queueId && q?.sendId && (qTtl <= 0 || !q.at || (qNow - q.at) < qTtl));
+        if (kept.length) bridge.queuedByThread.set(String(tid), kept);
+      }
     }
     if (Array.isArray(raw?.externalThreadIds)) {
       for (const tid of raw.externalThreadIds.slice(-500)) rememberBounded(bridge.externalThreadIds, tid, 500);
@@ -233,6 +248,8 @@ function writeBridgeStateNow(bridge: OpenMausBotBridge): void {
       quietQueue: bridge.quietQueue.slice(-100),
       pendingCards: [...bridge.pendingCards.entries()].slice(-20),
       deliveredOmbIds: [...bridge.deliveredOmbIds].slice(-200),
+      deliveredMedia: [...bridge.deliveredMedia].slice(-200),
+      queuedByThread: [...bridge.queuedByThread.entries()].slice(-50),
       chatThreads: [...bridge.chatThreads.entries()].slice(-200),
       selfThreads: [...bridge.selfThreads.entries()].slice(-100),
       externalThreadIds: [...bridge.externalThreadIds].slice(-500),
@@ -263,7 +280,12 @@ function writeBridgeStateNow(bridge: OpenMausBotBridge): void {
 export function saveBridgeState(bridge: OpenMausBotBridge, { immediate = false }: { immediate?: boolean } = {}): void {
   if (!bridge.stateFile) return;
   const delay = Number(bridge.stateSaveDebounceMs);
-  if (immediate || !(delay > 0)) {
+  if (immediate) {
+    writeBridgeStateNow(bridge);
+    return;
+  }
+  if (bridge.isStopped) return;
+  if (!(delay > 0)) {
     writeBridgeStateNow(bridge);
     return;
   }

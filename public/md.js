@@ -14,8 +14,9 @@
     const keep = [];
     const hold = (html) => `\u0000${keep.push(html) - 1}\u0000`;
     let s = src
-      .replace(/\\([\\`*_[\]<>|#])/g, (_, c) => hold(esc(c)))
-      .replace(/`([^`\n]+)`/g, (_, c) => hold(`<code>${esc(c)}</code>`))
+      .replace(/`([^`\n]+)`|\\([\\`*_[\]<>|#])/g, (_, code, escCh) => (
+        code !== undefined ? hold(`<code>${esc(code)}</code>`) : hold(esc(escCh))
+      ))
       .replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, t, u) => hold(`<a href="${esc(u)}" target="_blank" rel="noopener">${esc(t)}</a>`))
       .replace(/https?:\/\/[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]+/g, (raw) => {
         const u = trimBareUrl(raw);
@@ -41,9 +42,16 @@
     let inCode = false;
     for (let j = 0; j < trimmed.length; j += 1) {
       const ch = trimmed[j];
-      if (ch === '\\' && !inCode && j + 1 < trimmed.length) {
-        cur += ch + trimmed[++j];
-        continue;
+      if (ch === '\\' && j + 1 < trimmed.length) {
+        if (inCode && trimmed[j + 1] === '|') {
+          cur += '|';
+          j += 1;
+          continue;
+        }
+        if (!inCode) {
+          cur += ch + trimmed[++j];
+          continue;
+        }
       }
       if (ch === '`') {
         inCode = !inCode;
@@ -61,6 +69,19 @@
     return cells;
   }
 
+  function parseFenceOpen(line) {
+    const bm = /^\s*(`{3,})\s*([^`\n]*)$/.exec(line);
+    if (bm) return { ch: '`', len: bm[1].length, lang: bm[2].trim().split(/\s+/)[0] || '' };
+    const tm = /^\s*(~{3,})\s*([^\n]*)$/.exec(line);
+    if (tm) return { ch: '~', len: tm[1].length, lang: tm[2].trim().split(/\s+/)[0] || '' };
+    return null;
+  }
+
+  function isFenceClose(line, ch, len) {
+    const m = /^\s*(`{3,}|~{3,})\s*$/.exec(line);
+    return Boolean(m && m[1][0] === ch && m[1].length >= len);
+  }
+
   function render(md) {
     const lines = String(md ?? '').replace(/\r/g, '').split('\n');
     const out = [];
@@ -74,13 +95,13 @@
     while (i < lines.length) {
       const l = lines[i];
       let m;
-      if ((m = l.match(/^\s*(`{3,}|~{3,})\s*([\w-]*)\s*$/))) {
+      const fo = parseFenceOpen(l);
+      if (fo) {
         flush();
-        const fence = m[1], fChar = fence[0], fLen = fence.length, lang = m[2];
-        const closeRe = new RegExp(`^\\s*\\${fChar}{${fLen},}\\s*$`);
+        const { ch: fChar, len: fLen, lang } = fo;
         const body = [];
         i++;
-        while (i < lines.length && !closeRe.test(lines[i])) body.push(lines[i++]);
+        while (i < lines.length && !isFenceClose(lines[i], fChar, fLen)) body.push(lines[i++]);
         i++;
         const html = body.map((b) => lang === 'diff' && /^[+-]/.test(b) ? `<span class="${b[0] === '+' ? 'add' : 'del'}">${esc(b)}</span>` : esc(b)).join('\n');
         out.push(`<pre><code>${html}</code></pre>`);

@@ -30,6 +30,7 @@ import {
   parseInlineTriggerMention,
   parseStartMention,
 } from './mentions.ts';
+import { isExternalThread } from './thread-manager.ts';
 import type {
   BridgeChatContext,
   OmbTargetBot,
@@ -150,7 +151,7 @@ export async function handleInboundEvent(bridge: OpenMausBotBridge, ev: InboundE
   }
 
   const rawText = String(ev.text ?? '').trim();
-  if (isSelfSender && rawText && bridge.isEcho(rawText)) return;
+  if (isSelfSender && rawText && bridge.isEcho(rawText, chatId)) return;
 
   const atts = Array.isArray(ev.attachments) ? ev.attachments : [];
   if (!rawText && atts.length && atts.every((a) => bridge.isPendingOutFile(a))) {
@@ -225,6 +226,17 @@ export async function handleInboundEvent(bridge: OpenMausBotBridge, ev: InboundE
       : (ev.linkCard && !atts.length ? '请查看并总结我转发的这张卡片。' : '请查看我发送的附件。');
     if (quotedRoute) {
       bridge.clearPendingMedia();
+      let bareTargetBot: OmbTargetBot = {
+        id: quotedRoute.botId,
+        name: quotedRoute.botName,
+        threadId: quotedRoute.threadId,
+        isGroup: Boolean(quotedRoute.isGroup),
+      };
+      let bareReplyToOmbId: string | null = quotedRoute.ombMsgId ?? null;
+      if (isSelfChat && isExternalThread(bridge, quotedRoute.threadId)) {
+        bareTargetBot = await bridge.resolveSelfBotThread(bareTargetBot);
+        bareReplyToOmbId = null;
+      }
       const chatCtx = buildExternalChatCtx(bridge, {
         isSelfChat,
         chatId,
@@ -235,16 +247,11 @@ export async function handleInboundEvent(bridge: OpenMausBotBridge, ev: InboundE
         ev,
       });
       await bridge.dispatchToBot(
-        {
-          id: quotedRoute.botId,
-          name: quotedRoute.botName,
-          threadId: quotedRoute.threadId,
-          isGroup: Boolean(quotedRoute.isGroup),
-        },
+        bareTargetBot,
         bareMsg,
         mid,
         quotedId,
-        quotedRoute.ombMsgId ?? null,
+        bareReplyToOmbId,
         chatCtx,
       );
     } else if (isSelfChat && bridge.isStickyActive() && bridge.focus) {
@@ -495,7 +502,7 @@ export async function handleInboundEvent(bridge: OpenMausBotBridge, ev: InboundE
     privateReply = Boolean(!isSelfChat && effectiveParsed.bang);
     if (effectiveParsed.atStart) {
       const matcher = buildMentionMatcher(bridge.trigger, triggerAliases, knownNames);
-      for (let hops = 0; hops < 5 && /^@[^\s\u200B!:：,，]+/.test(bodyText); hops += 1) {
+      for (let hops = 0; hops < 5 && /^@[^\s\u200B!！:：,，]+/.test(bodyText); hops += 1) {
         const nested = parseStartMention(bodyText, bridge.trigger, triggerAliases, knownNames);
         if (!nested || !matcher.isKnownBotOrGroup(nested.mention)) break;
         if (!nested.isDefault) {
@@ -592,6 +599,10 @@ export async function handleInboundEvent(bridge: OpenMausBotBridge, ev: InboundE
       isGroup: Boolean(quotedRoute.isGroup),
     };
     replyToOmbId = quotedRoute.ombMsgId ?? null;
+    if (isSelfChat && isExternalThread(bridge, quotedRoute.threadId)) {
+      targetBot = await bridge.resolveSelfBotThread(targetBot);
+      replyToOmbId = null;
+    }
     const chatCtx = buildExternalChatCtx(bridge, {
       isSelfChat,
       chatId,

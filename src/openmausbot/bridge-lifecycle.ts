@@ -4,7 +4,7 @@ import type { OpenMausBotBridge } from './bridge.ts';
 import { formatOmbError } from './cards.ts';
 import { reconcilePendingCards } from './inbox.ts';
 import { inQuietHours } from './mentions.ts';
-import { handleSseEvent, pruneExpiredQueues } from './queue-and-sse.ts';
+import { handleSseEvent, pruneExpiredQueues, reconcileActiveBursts } from './queue-and-sse.ts';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -137,14 +137,46 @@ function resumeInFlightTurns(bridge: OpenMausBotBridge): void {
   }
 }
 
+function clearLifecycleTimersAndSse(bridge: OpenMausBotBridge): void {
+  bridge.sseAc?.abort();
+  bridge.sseAc = null;
+  if (bridge.quietTimer) {
+    clearInterval(bridge.quietTimer);
+    bridge.quietTimer = null;
+  }
+  if (bridge.cleanupTimer) {
+    clearInterval(bridge.cleanupTimer);
+    bridge.cleanupTimer = null;
+  }
+  if (bridge.reminderTimer) {
+    clearInterval(bridge.reminderTimer);
+    bridge.reminderTimer = null;
+  }
+}
+
 /** 启动桥接器：文件清理、提醒定时器、IM 通道、OMB SSE、卡片对账与中断恢复。 */
 export async function startBridgeLifecycle(bridge: OpenMausBotBridge): Promise<void> {
+  const mySeq = ++bridge.lifecycleSeq;
+  bridge.isStopped = false;
+  clearLifecycleTimersAndSse(bridge);
+  await bridge.sseTask?.catch(() => {});
+  if (bridge.isStopped || bridge.lifecycleSeq !== mySeq) return;
+
   const ttlMs = bridge.fileRetentionDays > 0 ? bridge.fileRetentionDays * DAY_MS : 0;
   const pullCacheDir = bridge.dataDir ? path.join(bridge.dataDir, 'in', 'pull') : '';
   if (ttlMs > 0) {
     pruneExpiredFiles(bridge.inDir, ttlMs, { now: bridge.now() });
     if (pullCacheDir) pruneExpiredFiles(pullCacheDir, ttlMs, { now: bridge.now() });
   }
+  await bridge.transport.start((ev) => Promise.resolve(bridge.onEvent(ev)).catch((e) => console.error('[omb-bridge]', e)));
+  if (bridge.isStopped || bridge.lifecycleSeq !== mySeq) return;
+
+  await bridge.refreshMultiBot({ force: true });
+  if (bridge.isStopped || bridge.lifecycleSeq !== mySeq) return;
+
+  // 在建立 SSE 订阅前先挂载中断恢复追踪器，避免启动期 SSE 提前到达的终态回复落入空窗
+  resumeInFlightTurns(bridge);
+
   bridge.cleanupTimer = setInterval(() => {
     if (ttlMs > 0) {
       pruneExpiredFiles(bridge.inDir, ttlMs, { now: bridge.now() });
@@ -153,19 +185,24 @@ export async function startBridgeLifecycle(bridge: OpenMausBotBridge): Promise<v
     bridge.pruneMemoryCaches();
   }, DAY_MS);
   bridge.cleanupTimer.unref?.();
-  if (bridge.reminderTimer) {
-    clearInterval(bridge.reminderTimer);
-    bridge.reminderTimer = null;
-  }
   bridge.reminderTimer = setInterval(() => {
     bridge.checkPendingReminders().catch(() => {});
   }, 60_000);
   bridge.reminderTimer.unref?.();
-  await bridge.transport.start((ev) => Promise.resolve(bridge.onEvent(ev)).catch((e) => console.error('[omb-bridge]', e)));
-  bridge.sseAc = new AbortController();
-  bridge.sseTask = bridge.client.subscribeEvents((evt) => handleSseEvent(bridge, evt), {
-    signal: bridge.sseAc.signal,
+
+  let sseReadyResolve!: () => void;
+  const sseReady = new Promise<void>((r) => { sseReadyResolve = r; });
+  const sseAc = new AbortController();
+  bridge.sseAc = sseAc;
+  const onAbortReady = () => sseReadyResolve();
+  sseAc.signal.addEventListener('abort', onAbortReady, { once: true });
+  bridge.sseTask = bridge.client.subscribeEvents(async (evt) => {
+    sseReadyResolve();
+    await handleSseEvent(bridge, evt);
+  }, {
+    signal: sseAc.signal,
     onError: (e) => {
+      sseReadyResolve();
       if (bridge.sseConnected) bridge.sseReconnects += 1;
       bridge.sseConnected = false;
       if (e?.status === 401 || e?.status === 403) {
@@ -187,11 +224,20 @@ export async function startBridgeLifecycle(bridge: OpenMausBotBridge): Promise<v
         });
       }
     },
-  }).catch((e) => { if (!bridge.sseAc?.signal.aborted) console.error('[omb-sse]', e); });
+  }).catch((e) => {
+    sseReadyResolve();
+    if (!sseAc.signal.aborted) console.error('[omb-sse]', e);
+  });
+  let readyTimer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    sseReady,
+    new Promise<void>((r) => { readyTimer = setTimeout(r, 1000); readyTimer.unref?.(); }),
+  ]);
+  if (readyTimer) clearTimeout(readyTimer);
+  sseAc.signal.removeEventListener('abort', onAbortReady);
   syncBridgeQuietTimer(bridge);
-  await bridge.refreshMultiBot({ force: true });
   reconcilePendingCards(bridge).catch(() => {});
-  resumeInFlightTurns(bridge);
+  reconcileActiveBursts(bridge).catch(() => {});
   if (!bridge.isTransportDisconnected() && bridge.disconnectedBuffer.length) {
     bridge.flushOutboundBuffer().catch(() => {});
   }
@@ -199,25 +245,15 @@ export async function startBridgeLifecycle(bridge: OpenMausBotBridge): Promise<v
 
 /** 优雅停止桥接器：排空出站、取消定时器、终止 SSE 并刷盘持久化状态。 */
 export async function stopBridgeLifecycle(bridge: OpenMausBotBridge): Promise<void> {
+  bridge.isStopped = true;
+  bridge.lifecycleSeq += 1;
   bridge.sseConnected = false;
   bridge.sseAuthError = null;
-  if (bridge.quietTimer) {
-    clearInterval(bridge.quietTimer);
-    bridge.quietTimer = null;
-  }
-  if (bridge.cleanupTimer) {
-    clearInterval(bridge.cleanupTimer);
-    bridge.cleanupTimer = null;
-  }
-  if (bridge.reminderTimer) {
-    clearInterval(bridge.reminderTimer);
-    bridge.reminderTimer = null;
-  }
+  clearLifecycleTimersAndSse(bridge);
   bridge.clearPendingMedia();
-  bridge.sseAc?.abort();
-  await bridge.drainOutbound(2000).catch(() => {});
   for (const turn of [...bridge.activeTurns.values()]) turn.dispose();
   bridge.activeTurns.clear();
+  await bridge.drainOutbound(2000).catch(() => {});
   bridge.flushState();
   await bridge.sseTask?.catch(() => {});
   await bridge.transport.stop?.();

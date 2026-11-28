@@ -518,6 +518,8 @@ export interface InFlightTurnMeta {
   threadId: string;
   reqMsgId: string | null;
   sendId: string | null;
+  steeredReqIds?: string[];
+  steeredSendIds?: string[];
   isGroup?: boolean;
   chatCtx: CompactChatContext | null;
   startedAt: number;
@@ -534,7 +536,7 @@ export interface TurnTrackerHandle {
   chatCtx: CompactChatContext | null;
   sawBusy: boolean;
   addSteeredRequest?: (reqMsgId: string | null, sendId?: string | null) => void;
-  onMessage: (msg: OmbMessage) => void;
+  onMessage: (msg: OmbMessage) => boolean;
   complete: (jobState?: string | null) => Promise<void>;
   dispose: () => void;
   markStopped: () => void;

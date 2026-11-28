@@ -29,13 +29,13 @@ async function handleActiveBurstMessage(bridge: OpenMausBotBridge, threadId: str
   if (msg.kind === 'text') {
     const trimmed = String(msg.text ?? '').trim();
     if (!trimmed) return false;
-    if (mid && bridge.deliveredOmbIds.has(mid)) return true;
-    if (mid) rememberBounded(bridge.deliveredOmbIds, mid);
     if (msg.turnTerminal !== false || watch.doneSeen) watch.deliveredText = true;
     if (watch.doneSeen && watch.deliveredText) {
       bridge.activeBursts.delete(watch.burstId);
       bridge.saveState();
     }
+    if (mid && bridge.deliveredOmbIds.has(mid)) return true;
+    if (mid) rememberBounded(bridge.deliveredOmbIds, mid);
     await deliverBotReply(bridge, {
       botId: watch.botId,
       botName: watch.botName,
@@ -122,14 +122,47 @@ async function handleActiveBurstMessage(bridge: OpenMausBotBridge, threadId: str
   return false;
 }
 
+/** 启动或 SSE 重连时对账持久化中的 /burst 并发任务，补发合并结果并清理僵尸监视器。 */
+export async function reconcileActiveBursts(bridge: OpenMausBotBridge): Promise<number> {
+  if (!bridge.activeBursts.size || typeof bridge.client?.getMessages !== 'function') return 0;
+  let reconciled = 0;
+  for (const [burstId, watch] of [...bridge.activeBursts.entries()]) {
+    try {
+      const res = await bridge.client.getMessages(watch.threadId, 50);
+      const msgs = Array.isArray(res?.messages) ? res.messages : [];
+      const burstIdx = msgs.findIndex((m) => m.kind === 'burst' && m.burst?.burstId === burstId && ['done', 'failed', 'cancelled'].includes(String(m.burst?.phase || '')));
+      if (burstIdx < 0) continue;
+      const terminalBurst = msgs[burstIdx];
+      const phase = String(terminalBurst.burst?.phase || '');
+      if (phase === 'done') {
+        watch.doneSeen = true;
+        const mergeText = msgs.slice(burstIdx + 1).find((m) => m.role === 'bot' && m.kind === 'text' && String(m.text ?? '').trim());
+        if (mergeText) {
+          await handleActiveBurstMessage(bridge, watch.threadId, mergeText);
+        } else {
+          bridge.activeBursts.delete(burstId);
+          bridge.saveState({ immediate: true });
+        }
+      } else {
+        await handleActiveBurstMessage(bridge, watch.threadId, terminalBurst);
+      }
+      reconciled += 1;
+    } catch { /* 对账失败时保留 watch 待下次事件处理 */ }
+  }
+  return reconciled;
+}
+
 function pickQueuedEntry(
   bridge: OpenMausBotBridge,
   preferredThreadId?: string | null,
+  strictThread = false,
 ): { threadId: string; list: QueuedTurnEntry[] } | null {
   if (preferredThreadId) {
     const preferred = bridge.queuedByThread.get(preferredThreadId);
     if (preferred?.length) return { threadId: preferredThreadId, list: preferred };
+    if (strictThread) return null;
   }
+  if (strictThread) return null;
   for (const [tid, list] of bridge.queuedByThread) {
     if (list.length) return { threadId: tid, list };
   }
@@ -304,6 +337,7 @@ async function handleProactiveMessage(bridge: OpenMausBotBridge, threadId: strin
 function claimQueuedUserMessage(bridge: OpenMausBotBridge, threadId: string, msg: OmbMessage): boolean {
   const list = bridge.queuedByThread.get(threadId);
   let hit: QueuedTurnEntry | null = null;
+  let fromSteered = false;
   if (list?.length) {
     const idx = list.findIndex((q) => (msg.sendId && q.sendId === msg.sendId) || (msg.queueId && q.queueId === msg.queueId));
     if (idx >= 0) {
@@ -314,11 +348,27 @@ function claimQueuedUserMessage(bridge: OpenMausBotBridge, threadId: string, msg
   if (!hit && msg.sendId && bridge.steeredQueue.has(msg.sendId)) {
     hit = bridge.steeredQueue.get(msg.sendId) ?? null;
     bridge.steeredQueue.delete(msg.sendId);
+    fromSteered = Boolean(hit);
   }
-  if (!hit) return false;
+  const reqMsgId = msg.id ? String(msg.id) : null;
+  if (!hit) {
+    // dispatchToBot 可能尚未拿到 HTTP 202，先记录早到的用户入站消息以便立即接管追踪
+    if (msg.sendId && bridge.pendingThreads.has(threadId)) {
+      bridge.earlyDequeuedBySendId.set(String(msg.sendId), { reqMsgId, threadId, at: bridge.now() });
+      trimMapCap(bridge.earlyDequeuedBySendId, 50);
+    }
+    return false;
+  }
 
-  const reqMsgId = msg.id ?? null;
+  if (hit) bridge.saveState();
   if (reqMsgId) rememberBounded(bridge.ownReqIds, reqMsgId);
+  if (fromSteered) {
+    const existing = [...bridge.activeTurns.values()].find((t) => t.threadId === threadId);
+    if (existing) {
+      existing.addSteeredRequest?.(reqMsgId, hit.sendId);
+      return true;
+    }
+  }
   const key = reqMsgId || `${threadId}:${hit.sendId}`;
   if (!bridge.activeTurns.has(key)) {
     const turn = bridge.trackTurn({
@@ -399,6 +449,7 @@ export async function cancelThreadQueue(bridge: OpenMausBotBridge, threadId: str
       }
     } catch { /* ignore stale queue item */ }
   }
+  if (cancelled > 0) bridge.saveState();
   return cancelled;
 }
 
@@ -407,17 +458,20 @@ export async function steerLatestQueue(
   bridge: OpenMausBotBridge,
   preferredThreadId?: string | null,
   targetChatId: string | null = null,
-  { banner = '' }: { banner?: string } = {},
+  { banner = '', strictThread = false }: { banner?: string; strictThread?: boolean } = {},
 ): Promise<void> {
   pruneExpiredQueues(bridge);
-  const hit = pickQueuedEntry(bridge, preferredThreadId);
+  const hit = pickQueuedEntry(bridge, preferredThreadId, strictThread);
   if (!hit) {
     await bridge.say(`${banner}当前没有排队中的消息。`, targetChatId ? { targetChatId } : null);
     return;
   }
   const q = hit.list[hit.list.length - 1];
   const res = await trySteerQueueItem(bridge, q, { targetChatId, banner });
-  if (res.steered) removeQueued(bridge, q.threadId, q.queueId);
+  if (res.steered) {
+    removeQueued(bridge, q.threadId, q.queueId);
+    bridge.saveState();
+  }
 }
 
 /** 对运行中的任务追加补充插队指令（@bot steer <补充要求>）。 */
@@ -462,10 +516,10 @@ export async function cancelLatestQueue(
   bridge: OpenMausBotBridge,
   preferredThreadId?: string | null,
   targetChatId: string | null = null,
-  { banner = '' }: { banner?: string } = {},
+  { banner = '', strictThread = false }: { banner?: string; strictThread?: boolean } = {},
 ): Promise<void> {
   pruneExpiredQueues(bridge);
-  const hit = pickQueuedEntry(bridge, preferredThreadId);
+  const hit = pickQueuedEntry(bridge, preferredThreadId, strictThread);
   if (!hit) {
     await bridge.say(`${banner}当前没有排队中的消息。`, targetChatId ? { targetChatId } : null);
     return;
@@ -486,11 +540,13 @@ export async function cancelLatestQueue(
       await bridge.client.cancelQueued(q.botId, q.queueId, q.threadId);
     }
     removeQueued(bridge, q.threadId, q.queueId);
+    bridge.saveState();
     await bridge.say(`${banner}🗑 已取消排队消息：「${clip(q.text, 50)}」`, route);
   } catch (e) {
     const status = (e as OmbHttpError | null | undefined)?.status;
     if (status === 404 || status === 409 || status === 410) {
       removeQueued(bridge, q.threadId, q.queueId);
+      bridge.saveState();
       await bridge.say(`${banner}🗑 队列消息已不在待办队列，已清理本地记录。`, route);
       return;
     }
@@ -508,6 +564,9 @@ export async function handleSseEvent(bridge: OpenMausBotBridge, evt: OmbSseEvent
   if (!wasConnected && bridge.pendingCards.size > 0) {
     void reconcilePendingCards(bridge).catch(() => {});
   }
+  if (!wasConnected && bridge.activeBursts.size > 0) {
+    void reconcileActiveBursts(bridge).catch(() => {});
+  }
   if ((evt.kind === 'message' || evt.kind === 'message.patch') && evt.message) {
     const threadId = evt.threadId ?? evt.message.threadId;
     if (!threadId) return;
@@ -517,8 +576,7 @@ export async function handleSseEvent(bridge: OpenMausBotBridge, evt: OmbSseEvent
     }
     let handled = false;
     for (const turn of bridge.activeTurns.values()) {
-      if (turn.threadId === threadId) {
-        turn.onMessage(evt.message);
+      if (turn.threadId === threadId && turn.onMessage(evt.message)) {
         handled = true;
       }
     }
@@ -530,8 +588,10 @@ export async function handleSseEvent(bridge: OpenMausBotBridge, evt: OmbSseEvent
   }
   if (evt.kind === 'bot' && evt.bot) {
     invalidateBotListCache(bridge);
+    const evtTid = evt.bot.threadId ? String(evt.bot.threadId) : '';
     for (const turn of bridge.activeTurns.values()) {
       if (turn.botId !== evt.bot.id || turn.isGroup) continue;
+      if (evtTid && turn.threadId !== evtTid) continue;
       if (evt.bot.busy) turn.sawBusy = true;
       else if (turn.sawBusy && !evt.bot.busy) turn.complete().catch(() => {});
     }

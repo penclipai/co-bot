@@ -127,6 +127,7 @@ export class OpenMausBotBridge {
   pendingThreadCounts = new Map<string, number>();
   queuedByThread = new Map<string, QueuedTurnEntry[]>();
   steeredQueue = new Map<string, QueuedTurnEntry>();
+  earlyDequeuedBySendId = new Map<string, { reqMsgId: string | null; threadId: string; at: number }>();
   pendingTaskPick: PendingTaskPick | null = null;
   pendingMediaIds: string[] = [];
   pendingMediaTimer: ReturnType<typeof setTimeout> | null = null;
@@ -144,8 +145,13 @@ export class OpenMausBotBridge {
   pendingFollowUps = new Map<string, PendingFollowUp>();
   inFlightTurns = new Map<string, InFlightTurnMeta>();
   pendingChatThreads = new Map<string, Promise<OmbTargetBot>>();
+  pendingSelfThreads = new Map<string, Promise<OmbTargetBot>>();
   outboundQueue = new Map<string, Promise<unknown>>();
   disconnectedBuffer: OutboundBufferItem[] = [];
+  flushingOutboundPromise: Promise<number> | null = null;
+  flushingQuietDigest = false;
+  inFlightSendBackIds = new Set<string>();
+  inFlightCardKeys = new Set<string>();
   stateSaveTimer: ReturnType<typeof setTimeout> | null = null;
   startedAt: number;
   sseReconnects = 0;
@@ -177,6 +183,8 @@ export class OpenMausBotBridge {
   sseAc: AbortController | null = null;
   sseTask: Promise<void> | null = null;
   sseConnected = false;
+  isStopped = false;
+  lifecycleSeq = 0;
   sseAuthError: string | null = null;
   consecutiveSseErrors = 0;
   lastAutoHealAt = 0;
@@ -504,8 +512,8 @@ export class OpenMausBotBridge {
   async refreshMultiBot(opts?: { force?: boolean }): Promise<OmbBot[]> { return refreshMultiBot(this, opts); }
   async resolveOwnerByThread(threadId: string): Promise<OmbTargetBot | null> { return resolveOwnerByThread(this, threadId); }
 
-  rememberEcho(text: string): void { this.msgCache.rememberEcho(text); }
-  isEcho(text: string): boolean { return this.msgCache.isEcho(text, this.outPrefix); }
+  rememberEcho(text: string, chatId?: string | null): void { this.msgCache.rememberEcho(text, chatId); }
+  isEcho(text: string, chatId?: string | null): boolean { return this.msgCache.isEcho(text, this.outPrefix, chatId); }
   channelCaps(): Partial<ChannelCapabilities> | null {
     const caps = this.transport?.capabilities;
     return caps && typeof caps === 'object' ? caps : null;
@@ -572,7 +580,7 @@ export class OpenMausBotBridge {
 
   resolveControlChatId(chatCtx: CompactChatContext | BridgeChatContext | null | undefined): string {
     if (!chatCtx?.isExternal) return this.selfChat;
-    if (this.chats.routeControlsToSelf !== false && this.selfChat) return this.selfChat;
+    if (this.chats.routeControlsToSelf !== false) return this.selfChat || '';
     if (chatCtx.privateReply) return this.selfChat || '';
     return chatCtx.controlChatId || chatCtx.replyChatId || chatCtx.originChatId || this.selfChat;
   }
@@ -716,10 +724,10 @@ export class OpenMausBotBridge {
   }
   sendOutboundFile(filePath: string, name: string, opts?: SendOutboundFileOpts) { return sendOutboundFile(this, filePath, name, opts); }
   onEvent(ev: InboundEvent) { return handleInboundEvent(this, ev); }
-  steerLatestQueue(preferredThreadId?: string | null, targetChatId: string | null = null, opts: { banner?: string } = {}) {
+  steerLatestQueue(preferredThreadId?: string | null, targetChatId: string | null = null, opts: { banner?: string; strictThread?: boolean } = {}) {
     return steerLatestQueue(this, preferredThreadId, targetChatId, opts);
   }
-  cancelLatestQueue(preferredThreadId?: string | null, targetChatId: string | null = null, opts: { banner?: string } = {}) {
+  cancelLatestQueue(preferredThreadId?: string | null, targetChatId: string | null = null, opts: { banner?: string; strictThread?: boolean } = {}) {
     return cancelLatestQueue(this, preferredThreadId, targetChatId, opts);
   }
   cancelThreadQueue(threadId: string) { return cancelThreadQueue(this, threadId); }
@@ -737,7 +745,8 @@ export class OpenMausBotBridge {
 
   trackTurn(params: {
     key: string; botId: string; botName: string; threadId: string; reqMsgId: string | null;
-    sendId: string | null; isGroup?: boolean; chatCtx?: CompactChatContext | BridgeChatContext | null; startedAt?: number;
+    sendId: string | null; steeredReqIds?: string[]; steeredSendIds?: string[];
+    isGroup?: boolean; chatCtx?: CompactChatContext | BridgeChatContext | null; startedAt?: number;
   }): TurnTrackerHandle {
     return createTurnTracker(this, params, {
       deliverBotReply: (args) => deliverBotReply(this, args),

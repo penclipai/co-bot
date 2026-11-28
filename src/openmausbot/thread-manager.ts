@@ -208,7 +208,7 @@ function registerThreadTarget(bridge: OpenMausBotBridge, targetBot: OmbTargetBot
   }
 }
 
-/** 确保自聊回到独立的自聊主线 Thread，防止误连到外群隔离 Thread。 */
+/** 确保自聊回到独立的自聊主线 Thread，防止误连到外群隔离 Thread（并发同 Bot 自动合流）。 */
 export async function resolveSelfBotThread(bridge: OpenMausBotBridge, targetBot: OmbTargetBot): Promise<OmbTargetBot> {
   if (!targetBot) return targetBot;
   if (!isExternalThread(bridge, targetBot.threadId)) {
@@ -226,7 +226,11 @@ export async function resolveSelfBotThread(bridge: OpenMausBotBridge, targetBot:
     setSelfThread(bridge, next);
     return next;
   }
-  try {
+  const botKey = String(targetBot.id);
+  const inflight = bridge.pendingSelfThreads.get(botKey);
+  if (inflight) return inflight;
+
+  const task = (async (): Promise<OmbTargetBot> => {
     const created = targetBot.isGroup && typeof bridge.client.createGroupTask === 'function'
       ? await bridge.client.createGroupTask(targetBot.id, { title: '自聊主线' })
       : (typeof bridge.client.createTask === 'function'
@@ -240,8 +244,12 @@ export async function resolveSelfBotThread(bridge: OpenMausBotBridge, targetBot:
       setSelfThread(bridge, next);
       return next;
     }
-  } catch { /* ignore */ }
-  return targetBot;
+    return targetBot;
+  })().catch(() => targetBot).finally(() => {
+    bridge.pendingSelfThreads.delete(botKey);
+  });
+  bridge.pendingSelfThreads.set(botKey, task);
+  return task;
 }
 
 export function setChatThread(bridge: OpenMausBotBridge, chatId: string, targetBot: OmbTargetBot): void {

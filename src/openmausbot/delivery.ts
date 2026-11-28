@@ -154,7 +154,9 @@ export async function claimUploads(
     }
     const safe = safeAttachmentName(a.name, 'file');
     const effChatId = a.chatId || chatIdForPath || originChatId || '';
-    const dest = path.join(bridge.inDir, fileSafe(effChatId) || 'chat', fileSafe(msgIdForPath) || 'f', safe);
+    const idTag = fileSafe(String(a.id)).slice(0, 16);
+    const destName = idTag ? `${idTag}-${safe}` : safe;
+    const dest = path.join(bridge.inDir, fileSafe(effChatId) || 'chat', fileSafe(msgIdForPath) || 'f', destName);
     try {
       if (!fs.existsSync(dest)) {
         fs.mkdirSync(path.dirname(dest), { recursive: true });
@@ -222,6 +224,7 @@ export async function forwardBotMedia(
   const canImages = bridge.supportsImages();
   if (!canFiles && !canImages) return 0;
   let forwarded = 0;
+  let mediaDirty = false;
   const outOpts: SendOutboundFileOpts = {
     ...(chatId ? { chatId } : {}),
     ...(replyTo ? { replyTo } : {}),
@@ -233,6 +236,7 @@ export async function forwardBotMedia(
       const k = `${msg.id}:__image__`;
       if (!bridge.deliveredMedia.has(k)) {
         rememberBounded(bridge.deliveredMedia, k);
+        mediaDirty = true;
         try {
           const { buf, mime } = await bridge.client.downloadMessageImage(threadId, msg.id);
           const ext = MIME_EXT[mime.split(';')[0].trim().toLowerCase()] || '.png';
@@ -256,6 +260,7 @@ export async function forwardBotMedia(
       const k = `${msg.id}:${attPath}`;
       if (bridge.deliveredMedia.has(k)) continue;
       rememberBounded(bridge.deliveredMedia, k);
+      mediaDirty = true;
       try {
         const res = await bridge.client.downloadMessageFile(threadId, msg.id, attPath);
         const safe = safeAttachmentName(att.name || res.name, `file-${Date.now()}`);
@@ -271,6 +276,7 @@ export async function forwardBotMedia(
       }
     }
   }
+  if (mediaDirty) bridge.saveState({ immediate: true });
   return forwarded;
 }
 
@@ -481,6 +487,16 @@ export async function deliverBotReply(
   } else if (isDirectExternalReply && !useDefaultExtBadge && customExtPrefix) {
     bodyCore = formatExternalBotPrefix(bodyCore, customExtPrefix);
   }
+  const bodyScan = scanAndRedactOutbound(bodyCore);
+  bodyCore = bodyScan.text;
+  if (bodyScan.redacted) {
+    bridge.securityRedactions = (Number(bridge.securityRedactions) || 0) + bodyScan.totalHits;
+    bridge.emitTelemetry('security_redacted', {
+      chatId: targetChatId || bridge.selfChat,
+      kind: 'text',
+      summary: `count=${bodyScan.totalHits} types=${bodyScan.hits.map((h) => h.type).join(',')}`,
+    });
+  }
 
   const draftFooter = draftKey && draftMeta
     ? `\n\n---\n👉 回复 \`#${draftRef} 确认\` 或 \`${bridge.trigger} sendback ${draftKey}\` 发回「${clip(draftMeta.originName, 16)}」，或引用本条回 \`确认发送\` / \`取消\` / 继续润色`
@@ -633,10 +649,12 @@ export async function deliverBotReply(
       const rawDoc = `${privHead}${proHead}${bodyCore}${delegationTagSuffix}`;
       const mdScan = scanAndRedactOutbound(rawDoc);
       const htmlBodyScan = scanAndRedactOutbound(`${proHead}${bodyCore}${delegationTagSuffix}`);
-      if (mdScan.redacted || htmlBodyScan.redacted) {
-        const hitsCount = mdScan.totalHits || htmlBodyScan.totalHits;
-        const hitTypes = (mdScan.redacted ? mdScan.hits : htmlBodyScan.hits).map((h) => h.type).join(',');
-        bridge.securityRedactions += hitsCount;
+      if (mdScan.redacted || htmlBodyScan.redacted || bodyScan.redacted) {
+        const extraHits = (mdScan.redacted ? mdScan.totalHits : 0) || (htmlBodyScan.redacted ? htmlBodyScan.totalHits : 0);
+        const hitsCount = extraHits || bodyScan.totalHits;
+        const srcHits = mdScan.redacted ? mdScan.hits : (htmlBodyScan.redacted ? htmlBodyScan.hits : bodyScan.hits);
+        const hitTypes = srcHits.map((h) => h.type).join(',');
+        if (extraHits > 0) bridge.securityRedactions += extraHits;
         bridge.emitTelemetry('security_redacted', {
           chatId: targetChatId || bridge.selfChat,
           kind: 'file',
@@ -773,31 +791,36 @@ export async function deliverBotReply(
 
 /** 将静默时段积攒的主动通知汇总发送至自聊并附带媒体。 */
 export async function flushQuietDigest(bridge: OpenMausBotBridge): Promise<number> {
-  if (!bridge.quietQueue.length) return 0;
-  const items = bridge.quietQueue.slice();
-  const lines = items.map((it) => {
-    const itemBot = bridge.displayBotName(it.botId, it.botName, { isGroup: Boolean(it.isGroup) });
-    const itemSpeaker = it.speakerName ? bridge.displayBotName(it.speakerBotId, it.speakerName) : '';
-    return `- **${itemSpeaker ? `${itemBot} · ${itemSpeaker}` : itemBot}**：${clip(it.text.replace(/\s+/g, ' '), 180)}`;
-  });
-  const last = items[items.length - 1];
-  const sentId = await bridge.say(
-    `🌙 **免打扰期间汇总（${items.length} 条）**\n${lines.join('\n')}`,
-    {
-      botId: last.botId,
-      botName: last.botName,
-      threadId: last.threadId,
-      ...(last.isGroup ? { isGroup: true } : {}),
-      ombMsgId: last.finalMsg?.id ?? null,
-    },
-  );
-  if (!sentId) return 0;
-  bridge.quietQueue.splice(0, items.length);
-  bridge.saveState();
-  for (const it of items) {
-    if (it.finalMsg) await forwardBotMedia(bridge, it.threadId, [it.finalMsg]);
+  if (bridge.flushingQuietDigest || !bridge.quietQueue.length) return 0;
+  bridge.flushingQuietDigest = true;
+  try {
+    const items = bridge.quietQueue.slice();
+    const lines = items.map((it) => {
+      const itemBot = bridge.displayBotName(it.botId, it.botName, { isGroup: Boolean(it.isGroup) });
+      const itemSpeaker = it.speakerName ? bridge.displayBotName(it.speakerBotId, it.speakerName) : '';
+      return `- **${itemSpeaker ? `${itemBot} · ${itemSpeaker}` : itemBot}**：${clip(it.text.replace(/\s+/g, ' '), 180)}`;
+    });
+    const last = items[items.length - 1];
+    const sentId = await bridge.say(
+      `🌙 **免打扰期间汇总（${items.length} 条）**\n${lines.join('\n')}`,
+      {
+        botId: last.botId,
+        botName: last.botName,
+        threadId: last.threadId,
+        ...(last.isGroup ? { isGroup: true } : {}),
+        ombMsgId: last.finalMsg?.id ?? null,
+      },
+    );
+    if (!sentId) return 0;
+    bridge.quietQueue.splice(0, items.length);
+    bridge.saveState();
+    for (const it of items) {
+      if (it.finalMsg) await forwardBotMedia(bridge, it.threadId, [it.finalMsg]);
+    }
+    return items.length;
+  } finally {
+    bridge.flushingQuietDigest = false;
   }
-  return items.length;
 }
 
 /** 监测会话 Token 上下文占比，超阈值提醒或在外部群静默自动压缩。 */

@@ -440,6 +440,32 @@ export async function dispatchToBot(
   };
 
   if (receipt?.queued === true) {
+    const early = bridge.earlyDequeuedBySendId.get(sendId);
+    if (early && early.threadId === threadId) {
+      bridge.earlyDequeuedBySendId.delete(sendId);
+      if (early.reqMsgId) rememberBounded(bridge.ownReqIds, early.reqMsgId);
+      if (ctxInfo.autoSteer && alreadyTracking) {
+        for (const activeTurn of bridge.activeTurns.values()) {
+          if (activeTurn.threadId === threadId) activeTurn.addSteeredRequest?.(early.reqMsgId, sendId);
+        }
+        return receipt;
+      }
+      const turnKey = early.reqMsgId || `${threadId}:${sendId}`;
+      if (!bridge.activeTurns.has(turnKey)) {
+        const turn = bridge.trackTurn({
+          key: turnKey,
+          botId: bot.id,
+          botName: bot.name,
+          threadId,
+          reqMsgId: early.reqMsgId,
+          sendId,
+          isGroup,
+          chatCtx: compactCtx,
+        });
+        turn.startWatcher();
+      }
+      return receipt;
+    }
     const queueId = receipt.queueId || sendId;
     const list = bridge.queuedByThread.get(threadId) ?? [];
     const entry: QueuedTurnEntry = { queueId, botId: bot.id, botName: bot.name, threadId, isGroup, text, sendId, at: bridge.now(), chatCtx: compactCtx };
@@ -448,16 +474,21 @@ export async function dispatchToBot(
     if (ctxInfo.autoSteer && receipt.queueId) {
       list.push(entry);
       bridge.queuedByThread.set(threadId, list);
+      bridge.saveState();
       const steerRes = await trySteerQueueItem(bridge, entry, {
         targetChatId: ctrlChat,
         banner: ctrlBanner,
         onQueuedText: (res) => `${ctrlBanner}⏳ 当前工具执行暂不支持直接插队${res.blockedBy ? `（${res.blockedBy}）` : ''}，已加入队列等待上一轮完成。`,
       });
-      if (steerRes.steered) removeQueued(bridge, threadId, entry.queueId);
+      if (steerRes.steered) {
+        removeQueued(bridge, threadId, entry.queueId);
+        bridge.saveState();
+      }
       return receipt;
     }
     list.push(entry);
     bridge.queuedByThread.set(threadId, list);
+    bridge.saveState();
     const who = bridge.botPrefix(bot.id, bot.name, { isGroup });
     const cmdTarget = botCommandTarget(bridge, bot.id, bot.name, { isGroup });
     const queueNotice = `📥 已排队，等当前任务完成后自动继续。\n回复 \`${cmdTarget} steer\` 立即插队，或 \`${cmdTarget} cancel\` 取消排队。`;

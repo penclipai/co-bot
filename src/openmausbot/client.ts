@@ -80,8 +80,6 @@ function parseDispositionName(header: string | null, fallbackPath: string): stri
 function matchByNameOrId<T extends { id: string; name?: string }>(pool: T[], q: string): T | null {
   const low = q.toLowerCase();
   return pool.find((x) => String(x.name ?? '').toLowerCase() === low)
-    ?? pool.find((x) => String(x.name ?? '').toLowerCase().startsWith(low))
-    ?? pool.find((x) => String(x.name ?? '').toLowerCase().includes(low))
     ?? pool.find((x) => x.id === q)
     ?? null;
 }
@@ -464,7 +462,7 @@ export class OpenMausBotClient {
         for (;;) {
           const { value, done } = await reader.read();
           if (done) break;
-          buf += dec.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+          buf = (buf + dec.decode(value, { stream: true })).replace(/\r\n/g, '\n');
           let cut: number;
           while ((cut = buf.indexOf('\n\n')) >= 0) {
             const block = buf.slice(0, cut);

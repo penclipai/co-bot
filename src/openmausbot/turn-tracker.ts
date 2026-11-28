@@ -103,6 +103,8 @@ export function createTurnTracker(
     threadId,
     reqMsgId,
     sendId,
+    steeredReqIds = [],
+    steeredSendIds = [],
     isGroup = false,
     chatCtx = null,
     startedAt: initStartedAt,
@@ -113,6 +115,8 @@ export function createTurnTracker(
     threadId: string;
     reqMsgId: string | null;
     sendId: string | null;
+    steeredReqIds?: string[];
+    steeredSendIds?: string[];
     isGroup?: boolean;
     chatCtx?: CompactChatContext | BridgeChatContext | null;
     startedAt?: number;
@@ -127,6 +131,9 @@ export function createTurnTracker(
   let intermediateTimer: ReturnType<typeof setTimeout> | null = null;
   let stallTimer: ReturnType<typeof setInterval> | null = null;
   let watcherAc: AbortController | null = null;
+  let watcherJobVersion: unknown = undefined;
+  let awaitingResumeVersion: unknown = undefined;
+  let pendingFinalJobState: string | null = null;
   let progressCount = 0;
   let intermediateBubbleCount = 0;
   let lastProgressAt = 0;
@@ -143,8 +150,14 @@ export function createTurnTracker(
   const deliveredIntermediateIds = new Set<string>();
   const pendingIntermediates: OmbMessage[] = [];
   const heldIntermediates: OmbMessage[] = [];
-  const trackedReqIds = new Set<string>(reqMsgId ? [String(reqMsgId)] : []);
-  const trackedSendIds = new Set<string>(sendId ? [String(sendId)] : []);
+  const trackedReqIds = new Set<string>([
+    ...(reqMsgId ? [String(reqMsgId)] : []),
+    ...steeredReqIds.filter(Boolean).map(String),
+  ]);
+  const trackedSendIds = new Set<string>([
+    ...(sendId ? [String(sendId)] : []),
+    ...steeredSendIds.filter(Boolean).map(String),
+  ]);
   const compactCtx = compactChatCtx(chatCtx);
 
   if (bridge.inFlightTurns) {
@@ -155,6 +168,8 @@ export function createTurnTracker(
       threadId,
       reqMsgId: reqMsgId ?? null,
       sendId: sendId ?? null,
+      ...(trackedReqIds.size ? { steeredReqIds: [...trackedReqIds] } : {}),
+      ...(trackedSendIds.size ? { steeredSendIds: [...trackedSendIds] } : {}),
       isGroup: Boolean(isGroup),
       chatCtx: compactCtx,
       startedAt,
@@ -310,7 +325,7 @@ export function createTurnTracker(
     dispose();
     bridge.activeTurns.delete(key);
     bridge.inFlightTurns?.delete(key);
-    bridge.saveState();
+    if (!bridge.isStopped) bridge.saveState({ immediate: true });
   };
 
   const markStopped = (): void => {
@@ -380,7 +395,7 @@ export function createTurnTracker(
     watcherAc = watchAc;
     (async () => {
       let since: unknown;
-      let version: unknown;
+      let version: unknown = awaitingResumeVersion !== undefined ? watcherJobVersion : undefined;
       let prevState: string | undefined;
       let errCount = 0;
       while (!settled && !ac.signal.aborted && !watchAc.signal.aborted) {
@@ -395,11 +410,15 @@ export function createTurnTracker(
           errCount = 0;
           if (job?.version !== version || job?.state !== prevState) {
             touchActivity();
+            if (awaitingResumeVersion !== undefined && job?.version !== awaitingResumeVersion && job?.state && !FINAL_JOB_STATES.has(job.state)) {
+              awaitingResumeVersion = undefined;
+            }
           }
           prevState = job?.state;
           since = job?.since;
           version = job?.version;
-          waitingForInput = job?.state === 'needs-input';
+          watcherJobVersion = version;
+          waitingForInput = job?.state === 'needs-input' || awaitingResumeVersion !== undefined;
           if (Array.isArray(job?.needsInput) && job.needsInput.length) {
             const res = await bridge.client.getMessages(threadId, 10);
             for (const m of res.messages ?? []) {
@@ -411,6 +430,11 @@ export function createTurnTracker(
             continue;
           }
           if (job?.state && FINAL_JOB_STATES.has(job.state)) {
+            if (awaitingResumeVersion !== undefined && (job?.version ?? '__final__') === awaitingResumeVersion) {
+              await new Promise((r) => setTimeout(r, 300));
+              continue;
+            }
+            awaitingResumeVersion = undefined;
             if (job.state === 'idle' && (bridge.now() - startedAt) < 2500) {
               const res = await bridge.client.getMessages(threadId, 10);
               const msgs = res.messages ?? [];
@@ -421,7 +445,9 @@ export function createTurnTracker(
               }
             }
             await complete(job.state);
-            return;
+            if (settled || stoppedByUser || ac.signal.aborted || watchAc.signal.aborted) return;
+            await new Promise((r) => setTimeout(r, 150));
+            continue;
           }
           await new Promise((r) => setTimeout(r, 50));
         } catch (e) {
@@ -447,7 +473,11 @@ export function createTurnTracker(
   };
 
   const complete = async (jobState: string | null = null): Promise<void> => {
-    if (settled || stoppedByUser || completing) return;
+    if (settled || stoppedByUser) return;
+    if (completing) {
+      if (jobState && FINAL_JOB_STATES.has(jobState)) pendingFinalJobState = jobState;
+      return;
+    }
     completing = true;
     try {
       const ctrlChat = bridge.resolveControlChatId(chatCtx);
@@ -465,7 +495,7 @@ export function createTurnTracker(
         return;
       }
 
-      if (settled || stoppedByUser) return;
+      if (settled || stoppedByUser || bridge.isStopped) return;
 
       const matched = collectTurnMessages(messages, trackedReqIds, trackedSendIds);
 
@@ -480,9 +510,14 @@ export function createTurnTracker(
         || matched.some((m) => m.turnFailed || m.error || m.kind === 'screen' || m.kind === 'burst' || m.kind === 'goal.run' || m.hasImage || (Array.isArray(m.attachments) && m.attachments.length > 0)),
       );
 
-      // `!evt.bot.busy` SSE 事件可能在新轮次尚未落库或上一轮尾波瞬间到达，避免过早判定空转
-      if (!hasEarlyContent && jobState === null && (bridge.now() - startedAt) < 3000) {
-        return;
+      // `!evt.bot.busy` SSE 事件可能在新轮次尚未落库或被其他线程结束影响，先核实当前 thread 的 job 状态再决定是否收口
+      if (!hasEarlyContent && jobState === null) {
+        if ((bridge.now() - startedAt) < 3000) return;
+        if (typeof bridge.client?.getJob === 'function') {
+          const curJob = await bridge.client.getJob(threadId, { scope: 'turn' }).catch(() => null);
+          if (settled || stoppedByUser) return;
+          if (curJob?.state === 'running' || curJob?.state === 'needs-input') return;
+        }
       }
 
       const awaitsTurnResume = Boolean(
@@ -492,6 +527,9 @@ export function createTurnTracker(
       );
       if (pendingMsg && awaitsTurnResume) {
         waitingForInput = true;
+        if (jobState && FINAL_JOB_STATES.has(jobState)) {
+          awaitingResumeVersion = watcherJobVersion ?? '__final__';
+        }
         await emitChain.catch(() => {});
         if (settled || stoppedByUser) return;
         await emitCard(botId, botName, threadId, pendingMsg, { isGroup, chatCtx });
@@ -502,10 +540,11 @@ export function createTurnTracker(
       }
 
       const droppedIntermediates = [...pendingIntermediates.splice(0), ...heldIntermediates.splice(0)];
+      if (settled || stoppedByUser || bridge.isStopped) return;
       teardownTurn(false);
 
       await emitChain.catch(() => {});
-      if (stoppedByUser) return;
+      if (stoppedByUser || bridge.isStopped) return;
 
       if (pendingMsg) {
         await emitCard(botId, botName, threadId, pendingMsg, { isGroup, chatCtx });
@@ -604,6 +643,7 @@ export function createTurnTracker(
       for (const m of undeliveredTexts) {
         if (m.id) rememberBounded(bridge.deliveredOmbIds, m.id);
       }
+      bridge.saveState({ immediate: true });
       if (isGroup) {
         const buckets = groupBySpeaker(undeliveredTexts);
         for (const b of buckets) {
@@ -642,6 +682,11 @@ export function createTurnTracker(
       await maybeWarnHighContext(botId, threadId, chatCtx);
     } finally {
       completing = false;
+      if (!settled && !stoppedByUser && pendingFinalJobState) {
+        const deferredState = pendingFinalJobState;
+        pendingFinalJobState = null;
+        void complete(deferredState).catch(() => {});
+      }
     }
   };
 
@@ -658,41 +703,48 @@ export function createTurnTracker(
     addSteeredRequest: (steeredReqId: string | null, steeredSendId: string | null = null) => {
       if (steeredReqId) trackedReqIds.add(String(steeredReqId));
       if (steeredSendId) trackedSendIds.add(String(steeredSendId));
+      const meta = bridge.inFlightTurns?.get(key);
+      if (meta) {
+        meta.steeredReqIds = [...trackedReqIds];
+        meta.steeredSendIds = [...trackedSendIds];
+        bridge.saveState({ immediate: true });
+      }
       touchActivity();
     },
-    onMessage: (msg: OmbMessage) => {
-      if (settled || !msg || msg.role !== 'bot') return;
-      if (msg.requestMessageId && trackedReqIds.size > 0 && !trackedReqIds.has(String(msg.requestMessageId))) return;
+    onMessage: (msg: OmbMessage): boolean => {
+      if (settled || !msg || msg.role !== 'bot') return false;
+      if (msg.requestMessageId && trackedReqIds.size > 0 && !trackedReqIds.has(String(msg.requestMessageId))) return false;
       touchActivity();
       waitingForInput = false;
-      if (msg.kind === 'digest') return;
+      awaitingResumeVersion = undefined;
+      if (msg.kind === 'digest') return true;
       if (msg.kind === 'activity') {
         latestActivity = formatActivity(msg);
         scheduleProgress();
-        return;
+        return true;
       }
       if (msg.kind === 'goal.run') {
         if (!msg.goalRun?.status || msg.goalRun.status === 'working') {
           latestActivity = formatGoalProgress(msg);
           scheduleProgress();
-          return;
+          return true;
         }
         complete().catch(() => {});
-        return;
+        return true;
       }
       if (messageNeedsInput(msg)) {
         flushIntermediates({ allowOverCap: true });
         enqueueEmit(() => emitCard(botId, botName, threadId, msg, { isGroup, chatCtx })).catch(() => {});
-        return;
+        return true;
       }
       if (isDeliverableTextKind(msg.kind) && !msg.turnTerminal) {
         const trimmed = deliverableTextOf(msg);
         const mid = msg.id ? String(msg.id) : null;
-        if (!trimmed || (mid && (bridge.deliveredOmbIds.has(mid) || deliveredIntermediateIds.has(mid)))) return;
-        if (pendingIntermediates.some((m) => mid && String(m.id) === mid) || heldIntermediates.some((m) => mid && String(m.id) === mid)) return;
+        if (!trimmed || (mid && (bridge.deliveredOmbIds.has(mid) || deliveredIntermediateIds.has(mid)))) return true;
+        if (pendingIntermediates.some((m) => mid && String(m.id) === mid) || heldIntermediates.some((m) => mid && String(m.id) === mid)) return true;
         if (msg.kind !== 'widget' && (silentProgress || (bridge.maxIntermediateBubbles > 0 && intermediateBubbleCount >= bridge.maxIntermediateBubbles))) {
           heldIntermediates.push(msg);
-          return;
+          return true;
         }
         lastHumanTextAt = bridge.now();
         if (progressTimer) {
@@ -710,13 +762,13 @@ export function createTurnTracker(
           }, delayMs);
           intermediateTimer.unref?.();
         }
-        return;
+        return true;
       }
       if (msg.kind === 'text' && msg.turnTerminal) {
         if (isGroup) {
           const trimmed = String(msg.text ?? '').trim();
           const mid = msg.id ? String(msg.id) : null;
-          if (!trimmed || (mid && (bridge.deliveredOmbIds.has(mid) || deliveredIntermediateIds.has(mid)))) return;
+          if (!trimmed || (mid && (bridge.deliveredOmbIds.has(mid) || deliveredIntermediateIds.has(mid)))) return true;
           const speakerName = msg.from?.name || '';
           const sameSpeakerParts: string[] = [];
           const sameSpeakerMsgs: OmbMessage[] = [];
@@ -770,10 +822,12 @@ export function createTurnTracker(
             turnStartedAt: startedAt,
             chatCtx,
           })).catch(() => {});
-          return;
+          return true;
         }
         complete().catch(() => {});
+        return true;
       }
+      return true;
     },
     complete,
     dispose,

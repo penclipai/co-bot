@@ -69,39 +69,57 @@ export async function replyMultiCardHint(bridge: OpenMausBotBridge): Promise<voi
   );
 }
 
+function getCardLockKey(card: PendingCard): string {
+  return String(card.requestId || (card.burstId ? `burst:${card.burstId}` : '') || card.ombMsgId || card.imMsgId || '');
+}
+
+async function withCardLock<T>(bridge: OpenMausBotBridge, card: PendingCard, fn: () => Promise<T>): Promise<T | undefined> {
+  const lockKey = getCardLockKey(card);
+  if (lockKey && bridge.inFlightCardKeys.has(lockKey)) return undefined;
+  if (lockKey) bridge.inFlightCardKeys.add(lockKey);
+  try {
+    return await fn();
+  } finally {
+    if (lockKey) bridge.inFlightCardKeys.delete(lockKey);
+  }
+}
+
 /** 推进多题提问卡至下一题，全部答完后汇总提交给 OpenMausBot。 */
 export async function advanceQuestionCard(bridge: OpenMausBotBridge, card: PendingCard, stepAnswer: string): Promise<unknown> {
-  const questions = Array.isArray(card.questions) ? card.questions : [];
-  const nextAnswers = [...(card.collectedAnswers ?? []), stepAnswer];
-  const nextIndex = (card.questionIndex ?? 0) + 1;
-  if (nextIndex < questions.length) {
-    const { ctrlChatId, who, route } = buildCardReplyContext(bridge, card);
-    const multiCard = bridge.pendingCards.size > 1;
-    const step = formatQuestionStepPrompt(who, card.title || '需要你做个决定', questions, nextIndex, {
-      multiCard,
-      inboxRef: card.inboxRef,
-    });
-    const originBanner = formatOriginBanner(card.chatCtx, ctrlChatId, bridge.selfChat, '的审批 / 确认');
-    const nextSentId = await bridge.say(`${originBanner}${step.text}`, route, null, null, { noBuffer: true });
-    if (!nextSentId) {
-      await bridge.say(withBadge(who, '⚠️ 下一题发送失败，请稍后重试当前回复。'), route);
+  return withCardLock(bridge, card, async () => {
+    const questions = Array.isArray(card.questions) ? card.questions : [];
+    const nextAnswers = [...(card.collectedAnswers ?? []), stepAnswer];
+    const nextIndex = (card.questionIndex ?? 0) + 1;
+    if (nextIndex < questions.length) {
+      const { ctrlChatId, who, route } = buildCardReplyContext(bridge, card);
+      const multiCard = bridge.pendingCards.size > 1;
+      const step = formatQuestionStepPrompt(who, card.title || '需要你做个决定', questions, nextIndex, {
+        multiCard,
+        inboxRef: card.inboxRef,
+      });
+      const originBanner = formatOriginBanner(card.chatCtx, ctrlChatId, bridge.selfChat, '的审批 / 确认');
+      const nextSentId = await bridge.say(`${originBanner}${step.text}`, route, null, null, { noBuffer: true });
+      if (!nextSentId) {
+        await bridge.say(withBadge(who, '⚠️ 下一题发送失败，请稍后重试当前回复。'), route);
+        return undefined;
+      }
+      bridge.pendingCards.delete(card.imMsgId);
+      if (!card.chatCtx?.isExternal) bridge.lastBotReplyAt = bridge.now();
+      bridge.pendingCards.set(nextSentId, {
+        ...card,
+        imMsgId: nextSentId,
+        chatId: ctrlChatId,
+        questionIndex: nextIndex,
+        collectedAnswers: nextAnswers,
+        options: questions[nextIndex]?.options ?? [],
+        createdAt: bridge.now(),
+      });
+      bridge.saveState();
       return undefined;
     }
-    bridge.pendingCards.delete(card.imMsgId);
-    if (!card.chatCtx?.isExternal) bridge.lastBotReplyAt = bridge.now();
-    bridge.pendingCards.set(nextSentId, {
-      ...card,
-      imMsgId: nextSentId,
-      chatId: ctrlChatId,
-      questionIndex: nextIndex,
-      collectedAnswers: nextAnswers,
-      options: questions[nextIndex]?.options ?? [],
-    });
-    bridge.saveState();
-    return undefined;
-  }
-  const combined = questions.length > 1 ? formatMultiQuestionAnswers(questions, nextAnswers) : stepAnswer;
-  return answerCard(bridge, card, 'answer', combined);
+    const combined = questions.length > 1 ? formatMultiQuestionAnswers(questions, nextAnswers) : stepAnswer;
+    return submitAnswerCard(bridge, card, 'answer', combined);
+  });
 }
 
 /** 处理 `/burst` 预览卡片在 IM 中的确认执行或取消操作。 */
@@ -110,73 +128,87 @@ export async function handleBurstCardAction(
   card: PendingCard,
   action: 'run' | 'cancel',
 ): Promise<void> {
-  if (!card.burstId) {
-    deleteCard(bridge, card);
-    return;
-  }
-  const { who, route } = buildCardReplyContext(bridge, card);
-  try {
+  await withCardLock(bridge, card, async () => {
+    if (!card.burstId) {
+      deleteCard(bridge, card);
+      return;
+    }
+    const { who, route } = buildCardReplyContext(bridge, card);
     try {
-      if (action === 'run') await bridge.client.runBurst(card.burstId);
-      else await bridge.client.cancelBurst(card.burstId);
+      try {
+        if (action === 'run') await bridge.client.runBurst(card.burstId);
+        else await bridge.client.cancelBurst(card.burstId);
+      } catch (e) {
+        cleanupIfStaleCardError(bridge, card, e);
+        throw e;
+      }
+      deleteCard(bridge, card);
+      bridge.emitTelemetry('card_answer', { botName: card.botName, kind: action === 'run' ? 'burst_run' : 'burst_cancel' });
+      if (!card.chatCtx?.isExternal) bridge.lastBotReplyAt = bridge.now();
+      if (action === 'run') {
+        const cutoff = bridge.now() - 2 * 60 * 60_000;
+        for (const [k, w] of bridge.activeBursts) if (w.startedAt < cutoff) bridge.activeBursts.delete(k);
+        bridge.activeBursts.set(card.burstId, {
+          burstId: card.burstId,
+          botId: card.botId,
+          botName: card.botName,
+          threadId: card.threadId,
+          isGroup: Boolean(card.isGroup),
+          chatCtx: card.chatCtx ?? null,
+          startedAt: bridge.now(),
+        });
+        bridge.saveState({ immediate: true });
+        await bridge.say(withBadge(who, '✅ 已启动并发拆分任务，完成后会自动汇总回复。'), route);
+      } else {
+        await bridge.say(withBadge(who, '❎ 已取消该并发拆分任务。'), route);
+      }
     } catch (e) {
-      cleanupIfStaleCardError(bridge, card, e);
-      throw e;
+      await bridge.say(withBadge(who, `⚠️ 并发任务操作失败：${formatOmbError(e)}`), route);
     }
-    deleteCard(bridge, card);
-    bridge.emitTelemetry('card_answer', { botName: card.botName, kind: action === 'run' ? 'burst_run' : 'burst_cancel' });
-    if (!card.chatCtx?.isExternal) bridge.lastBotReplyAt = bridge.now();
-    if (action === 'run') {
-      const cutoff = bridge.now() - 2 * 60 * 60_000;
-      for (const [k, w] of bridge.activeBursts) if (w.startedAt < cutoff) bridge.activeBursts.delete(k);
-      bridge.activeBursts.set(card.burstId, {
-        burstId: card.burstId,
-        botId: card.botId,
-        botName: card.botName,
-        threadId: card.threadId,
-        isGroup: Boolean(card.isGroup),
-        chatCtx: card.chatCtx ?? null,
-        startedAt: bridge.now(),
-      });
-      bridge.saveState({ immediate: true });
-      await bridge.say(withBadge(who, '✅ 已启动并发拆分任务，完成后会自动汇总回复。'), route);
-    } else {
-      await bridge.say(withBadge(who, '❎ 已取消该并发拆分任务。'), route);
-    }
-  } catch (e) {
-    await bridge.say(withBadge(who, `⚠️ 并发任务操作失败：${formatOmbError(e)}`), route);
-  }
+  });
 }
 
 /** 跳过阻塞类卡片（凭据 / 连接器 / 登录验证）。 */
 export async function dismissBlockCard(bridge: OpenMausBotBridge, card: PendingCard): Promise<void> {
-  const cardBotId = card.cardBotId || card.botId;
-  const { who, route } = buildCardReplyContext(bridge, card);
-  try {
+  await withCardLock(bridge, card, async () => {
+    const cardBotId = card.cardBotId || card.botId;
+    const { who, route } = buildCardReplyContext(bridge, card);
     try {
-      const ombId = card.ombMsgId ?? '';
-      if (card.cardKind === 'secret') {
-        await bridge.client.dismissSecretCard(cardBotId, ombId, card.threadId);
-      } else if (card.cardKind === 'connector') {
-        await bridge.client.dismissConnectorCard(cardBotId, ombId, card.threadId);
-      } else if (card.cardKind === 'signIn') {
-        await bridge.client.cancelSignInCard(cardBotId, ombId, card.threadId);
+      try {
+        const ombId = card.ombMsgId ?? '';
+        if (card.cardKind === 'secret') {
+          await bridge.client.dismissSecretCard(cardBotId, ombId, card.threadId);
+        } else if (card.cardKind === 'connector') {
+          await bridge.client.dismissConnectorCard(cardBotId, ombId, card.threadId);
+        } else if (card.cardKind === 'signIn') {
+          await bridge.client.cancelSignInCard(cardBotId, ombId, card.threadId);
+        }
+      } catch (e) {
+        cleanupIfStaleCardError(bridge, card, e);
+        throw e;
       }
+      deleteCard(bridge, card);
+      bridge.emitTelemetry('card_dismiss', { botName: card.botName, kind: card.cardKind });
+      if (!card.chatCtx?.isExternal) bridge.lastBotReplyAt = bridge.now();
+      await bridge.say(withBadge(who, '⏭ 已跳过该步骤，继续执行。'), route);
     } catch (e) {
-      cleanupIfStaleCardError(bridge, card, e);
-      throw e;
+      await bridge.say(withBadge(who, `⚠️ 跳过操作失败：${formatOmbError(e)}`), route);
     }
-    deleteCard(bridge, card);
-    bridge.emitTelemetry('card_dismiss', { botName: card.botName, kind: card.cardKind });
-    if (!card.chatCtx?.isExternal) bridge.lastBotReplyAt = bridge.now();
-    await bridge.say(withBadge(who, '⏭ 已跳过该步骤，继续执行。'), route);
-  } catch (e) {
-    await bridge.say(withBadge(who, `⚠️ 跳过操作失败：${formatOmbError(e)}`), route);
-  }
+  });
 }
 
 /** 提交审批卡或提问卡响应并反馈回执。 */
 export async function answerCard(
+  bridge: OpenMausBotBridge,
+  card: PendingCard,
+  behavior: string,
+  message?: string,
+  opts: { always?: boolean; rememberCommand?: boolean } = {},
+): Promise<unknown> {
+  return withCardLock(bridge, card, () => submitAnswerCard(bridge, card, behavior, message, opts));
+}
+
+async function submitAnswerCard(
   bridge: OpenMausBotBridge,
   card: PendingCard,
   behavior: string,

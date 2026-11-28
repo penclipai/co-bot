@@ -104,7 +104,7 @@ export function parseStartMention(
   knownNames: string[] = [],
 ): MentionParseResult | null {
   const { isDefaultName } = buildMentionMatcher(trigger, aliases, knownNames);
-  const atMatch = rawText.match(/^@([^\s\u200B!:：,，]+)(!)?[\s:：,，]*([\s\S]*)$/);
+  const atMatch = rawText.match(/^@([^\s\u200B!！:：,，]+)([!！])?[\s:：,，]*([\s\S]*)$/);
   if (atMatch) {
     const mention = atMatch[1];
     return {
@@ -119,7 +119,7 @@ export function parseStartMention(
   // 支持不带 `@` 前缀的自定义触发词（例如 `co-bot ...` 或显式配置的无 @ 别名）
   if (trigger && !String(trigger).startsWith('@')) {
     const esc = String(trigger).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const customM = rawText.match(new RegExp(`^${esc}(!)?(?:[\\s:：,，]+([\\s\\S]*))?$`, 'i'));
+    const customM = rawText.match(new RegExp(`^${esc}([!！])?(?:[\\s:：,，]+([\\s\\S]*))?$`, 'i'));
     if (customM) {
       return {
         mention: trigger,
@@ -136,7 +136,7 @@ export function parseStartMention(
 export function maskNonTriggerSpans(s: unknown): string {
   return String(s ?? '')
     .replace(
-      /(```[\s\S]*?```|`[^`\n]+`|「[^」\n]*」|『[^』\n]*』|“[^”\n]*”|‘[^’\n]*’|"[^"\n]*"|'[^'\n]*')/g,
+      /(```[\s\S]*?```|`[^`\n]+`|「[^」\n]*」|『[^』\n]*』|“[^”\n]*”|‘[^’\n]*’|"[^"\n]*"|(?<![A-Za-z0-9])'[^'\n]*'(?![A-Za-z0-9]))/g,
       (m) => ' '.repeat(m.length),
     )
     .replace(/^[ \t]*>[^\n]*/gm, (m) => ' '.repeat(m.length));
@@ -150,7 +150,7 @@ export function parseInlineTriggerMention(
 ): MentionParseResult | null {
   const { isDefaultName, isKnownBotOrGroup } = buildMentionMatcher(trigger, aliases, knownNames);
   const masked = maskNonTriggerSpans(rawText);
-  const re = /(^|[^A-Za-z0-9._%+-])@([^\s@\u200B!:：,，;；)）\]】」』"'”’?？]+)(!)?/g;
+  const re = /(^|[^A-Za-z0-9._%+-])@([^\s@\u200B!！:：,，;；)）\]】」』"'”’?？]+)([!！])?/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(masked)) !== null) {
     const mention = m[2];
@@ -187,9 +187,10 @@ export function hasNonBotMention(
     }
   }
   const masked = String(rawText ?? '').replace(/(```[\s\S]*?```|`[^`\n]+`)/g, ' ');
-  const re = /(^|[^A-Za-z0-9._%+-])@([^\s@\u200B!:：,，;；)）\]】」』"'”’?？]+)/g;
+  const re = /(^|[^A-Za-z0-9._%+-])@([^\s@\u200B!！:：,，;；)）\]】」』"'”’?？]+)/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(masked)) !== null) {
+    if (m[2].includes('/')) continue;
     if (!isKnownBotOrGroup(m[2])) return true;
   }
   return false;

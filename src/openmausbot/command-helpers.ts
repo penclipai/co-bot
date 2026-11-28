@@ -38,6 +38,9 @@ export function resolveChatOrId(
     return { id: chatCtx.originChatId, name: chatCtx.chatName || chatCtx.originChatId, type: chatCtx.chatType };
   }
   if (!q) return null;
+  if (/^(?:self|自聊)$/i.test(q)) {
+    return bridge.selfChat ? { id: bridge.selfChat, name: '自聊', type: 'self' } : null;
+  }
   return bridge.resolveKnownChat(q) ?? (/^[\w.:-]+$/.test(q) ? { id: q, name: q, type: 'group' } : null);
 }
 
@@ -183,7 +186,17 @@ export function makeCommandSink(
     chatId: targetId,
     banner: originBanner,
     say: async (text, route = null, replyTo = null, actions = null) => {
-      if (!targetId) return null;
+      if (!targetId) {
+        if (sensitive) {
+          console.warn('[omb-bridge] 敏感指令结果需回传自聊，但尚未获知 selfChatId，已拦截防外泄');
+          bridge.emitTelemetry('policy_denied', {
+            chatId: chatCtx.originChatId,
+            chatType: chatCtx.chatType,
+            summary: 'reason=missing_self_chat_for_sensitive_command',
+          });
+        }
+        return null;
+      }
       const head = !bannerSent ? originBanner : '';
       bannerSent = true;
       const mergedRoute = route ? { ...route, targetChatId: targetId } : { targetChatId: targetId };
@@ -191,7 +204,17 @@ export function makeCommandSink(
       return bridge.say(`${head}${text}`, mergedRoute, rt, actions);
     },
     sendFile: async (filePath, name, opts = {}) => {
-      if (!targetId) return null;
+      if (!targetId) {
+        if (sensitive) {
+          console.warn('[omb-bridge] 敏感文件结果需回传自聊，但尚未获知 selfChatId，已拦截防外泄');
+          bridge.emitTelemetry('policy_denied', {
+            chatId: chatCtx.originChatId,
+            chatType: chatCtx.chatType,
+            summary: 'reason=missing_self_chat_for_sensitive_file',
+          });
+        }
+        return null;
+      }
       return bridge.sendOutboundFile(filePath, name, { ...opts, chatId: targetId });
     },
   };
@@ -215,7 +238,13 @@ export async function stopTarget(
   });
   if (!matches.length && !isExternal) {
     const fallback = [...bridge.activeTurns.values()].filter((t) => !t.chatCtx?.isExternal).at(-1);
-    if (fallback) matches.push(fallback);
+    if (fallback) {
+      matches.push(fallback);
+    } else {
+      const extTurns = [...bridge.activeTurns.values()].filter((t) => t.chatCtx?.isExternal);
+      const extFallback = extTurns.filter((t) => t.botId === target.botId).at(-1) ?? extTurns.at(-1);
+      if (extFallback) matches.push(extFallback);
+    }
   }
   for (const active of matches) {
     if (typeof active.markStopped === 'function') active.markStopped();
@@ -226,29 +255,55 @@ export async function stopTarget(
       bridge.saveState();
     }
   }
+  const eff = matches[0]
+    ? {
+      botId: matches[0].botId,
+      botName: matches[0].botName,
+      threadId: matches[0].threadId,
+      isGroup: Boolean(matches[0].isGroup),
+      extChatName: matches[0].chatCtx?.isExternal
+        ? (matches[0].chatCtx.chatName || matches[0].chatCtx.originChatId || '')
+        : '',
+    }
+    : { ...target, isGroup: Boolean(target.isGroup), extChatName: '' };
   let removedCards = false;
   for (const [k, c] of bridge.pendingCards) {
-    if (target.threadId && c.threadId === target.threadId) {
+    if (eff.threadId && c.threadId === eff.threadId) {
       recordClosedInboxRef(bridge, c.inboxRef, c.title || '审批卡');
       bridge.pendingCards.delete(k);
       removedCards = true;
     }
   }
   if (removedCards) bridge.saveState();
-  const cancelledQ = target.threadId && typeof bridge.cancelThreadQueue === 'function'
-    ? await bridge.cancelThreadQueue(target.threadId)
+  const cancelledQ = eff.threadId && typeof bridge.cancelThreadQueue === 'function'
+    ? await bridge.cancelThreadQueue(eff.threadId)
     : 0;
-  if (target.isGroup && typeof bridge.client.interruptGroup === 'function') {
-    await bridge.client.interruptGroup(target.botId, target.threadId);
+  if (eff.isGroup && typeof bridge.client.interruptGroup === 'function') {
+    await bridge.client.interruptGroup(eff.botId, eff.threadId);
   } else {
-    await bridge.client.interrupt(target.botId, target.threadId);
+    await bridge.client.interrupt(eff.botId, eff.threadId);
   }
   if (!isExternal) {
     bridge.lastBotReplyAt = 0;
     bridge.clearPickers?.();
   }
   const qNote = cancelledQ > 0 ? `（已同时取消 ${cancelledQ} 条排队消息）` : '';
-  await say(`⏹ 已请求停止 **${showBotName(bridge, target.botId, target.botName, Boolean(target.isGroup))}**${qNote}`);
+  const originNote = !isExternal && eff.extChatName ? `（来自「${eff.extChatName}」）` : '';
+  await say(`⏹ 已请求停止 **${showBotName(bridge, eff.botId, eff.botName, eff.isGroup)}**${originNote}${qNote}`);
+}
+
+function resolveExternalScopedThreadId(
+  bridge: OpenMausBotBridge,
+  chatCtx: BridgeChatContext,
+  target: OmbTargetBot,
+  quotedRoute: MsgRoute | null | undefined,
+): string | null {
+  if (quotedRoute?.threadId) return quotedRoute.threadId;
+  if (bridge.chats.isolateThreadsByChat === false) return target?.threadId ?? null;
+  const originId = String(chatCtx.originChatId || '').trim();
+  const botId = String(target?.id || '').trim();
+  if (!originId || !botId) return null;
+  return bridge.chatThreads.get(`${originId}:${botId}`)?.threadId ?? null;
 }
 
 /** 统一处理 `@bot steer [补充内容]` 与 `@bot cancel` 队列控制指令。 */
@@ -274,15 +329,23 @@ export async function runQueueAction(
     cmdTarget: string;
   },
 ): Promise<boolean> {
+  const isExternal = Boolean(chatCtx?.isExternal);
+  const tid = isExternal && chatCtx
+    ? resolveExternalScopedThreadId(bridge, chatCtx, target, quotedRoute)
+    : (quotedRoute?.threadId ?? target?.threadId ?? bridge.focus?.threadId ?? null);
   const steerM = raw.match(/^(?:steer|插队)(?:\s+([\s\S]+))?$/i);
   if (steerM) {
     const supplement = (steerM[1] ?? '').trim();
-    const tid = quotedRoute?.threadId ?? target?.threadId ?? (chatCtx?.isExternal ? null : bridge.focus?.threadId);
     if (supplement && typeof bridge.dispatchSteerSupplement === 'function') {
+      if (isExternal && !tid) {
+        await sensSink.say(`ℹ️ 当前会话暂无运行中或排队中的任务，如需提问请直接发送 \`${cmdTarget} ${supplement}\`。`);
+        return true;
+      }
+      const steerTarget = quotedRoute
+        ? { id: quotedRoute.botId, name: quotedRoute.botName, threadId: quotedRoute.threadId, isGroup: Boolean(quotedRoute.isGroup) }
+        : (tid ? { ...target, threadId: tid } : target);
       await bridge.dispatchSteerSupplement(
-        quotedRoute
-          ? { id: quotedRoute.botId, name: quotedRoute.botName, threadId: quotedRoute.threadId, isGroup: Boolean(quotedRoute.isGroup) }
-          : target,
+        steerTarget,
         supplement,
         mid,
         quotedId,
@@ -291,12 +354,11 @@ export async function runQueueAction(
       );
       return true;
     }
-    await bridge.steerLatestQueue(tid ?? null, sensSink.chatId, { banner: sensSink.banner });
+    await bridge.steerLatestQueue(tid ?? null, sensSink.chatId, { banner: sensSink.banner, strictThread: isExternal });
     return true;
   }
   if (/^(cancel|取消|取消排队)$/i.test(raw)) {
-    const tid = quotedRoute?.threadId ?? target?.threadId ?? (chatCtx?.isExternal ? null : bridge.focus?.threadId);
-    await bridge.cancelLatestQueue(tid ?? null, sensSink.chatId, { banner: sensSink.banner });
+    await bridge.cancelLatestQueue(tid ?? null, sensSink.chatId, { banner: sensSink.banner, strictThread: isExternal });
     return true;
   }
   return false;

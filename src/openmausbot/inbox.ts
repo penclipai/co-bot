@@ -338,7 +338,8 @@ export async function reconcilePendingCards(bridge: OpenMausBotBridge): Promise<
       && jobIdle
       && (card.cardKind === 'burst' || (countByThread.get(card.threadId) ?? 0) >= 50 || Boolean(job?.conversation)),
     );
-    if (isOmbCardMessageResolved(matched) || (matched && jobIdle) || missingButScrolledIdle) {
+    const canClearByIdleJob = Boolean(matched && jobIdle && (!card.cardKind || card.cardKind === 'card'));
+    if (isOmbCardMessageResolved(matched) || canClearByIdleJob || missingButScrolledIdle) {
       recordClosedInboxRef(bridge, card.inboxRef, card.title || '审批/提问卡');
       bridge.pendingCards.delete(k);
       if (card.requestId) bridge.deliveredCards.delete(card.requestId);

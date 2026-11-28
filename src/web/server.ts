@@ -91,7 +91,12 @@ export class WebServer {
   }
 
   async #handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-    const url = new URL(req.url ?? '/', 'http://local');
+    let url: URL;
+    try {
+      url = new URL(req.url ?? '/', 'http://local');
+    } catch {
+      return send(res, 400, { error: 'invalid url' });
+    }
     const reqMethod = req.method === 'HEAD' ? 'GET' : (req.method ?? 'GET');
     let params: RegExpMatchArray | null = null;
     const r = this.routes.find((x) => {

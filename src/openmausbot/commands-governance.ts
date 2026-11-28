@@ -510,6 +510,10 @@ export async function handleGovernanceCommand(
         await sensSink.say(`未找到匹配会话「${who}」，发 \`${bridge.trigger} chats\` 查看已知会话。`);
         return true;
       }
+      if (isExternal && targetChat.id !== curChatId) {
+        await sensSink.say(`⚠️ 外部会话仅支持解绑当前会话，请在自聊中执行 \`${bridge.trigger} bind unbind ${who}\`。`);
+        return true;
+      }
       const removed = bridge.unbindChatProject(targetChat.id);
       await sensSink.say(removed
         ? `🔓 已解除「${targetChat.name || targetChat.id}」的项目绑定。`
@@ -519,13 +523,16 @@ export async function handleGovernanceCommand(
     let targetChat: { id: string; name: string } = { id: curChatId, name: curChatName };
     let spec = sub;
     let hasTwoArgs = false;
-    const twoM = sub.match(/^(\S+)\s+([\s\S]+)$/);
-    if (twoM) {
-      const maybeChat = resolveChatOrId(bridge, twoM[1]);
-      if (maybeChat && (!isExternal || maybeChat.id === curChatId)) {
-        targetChat = maybeChat;
-        spec = twoM[2].trim();
-        hasTwoArgs = true;
+    const wholeMatched = matchProjectSpec(sub, bridge.projects);
+    if (!wholeMatched.ok) {
+      const twoM = sub.match(/^(\S+)\s+([\s\S]+)$/);
+      if (twoM) {
+        const maybeChat = resolveChatOrId(bridge, twoM[1]);
+        if (maybeChat && (!isExternal || maybeChat.id === curChatId)) {
+          targetChat = maybeChat;
+          spec = twoM[2].trim();
+          hasTwoArgs = true;
+        }
       }
     }
     if (hasTwoArgs && /^(?:unbind|clear|off|del|remove|解绑|清除)$/i.test(spec)) {
@@ -535,7 +542,7 @@ export async function handleGovernanceCommand(
         : `会话「${targetChat.name || targetChat.id}」当前未绑定项目。`);
       return true;
     }
-    const matched = matchProjectSpec(spec, bridge.projects);
+    const matched = hasTwoArgs ? matchProjectSpec(spec, bridge.projects) : wholeMatched;
     if (!matched.ok || !matched.project) {
       if (!isExternal && !hasTwoArgs && bridge.resolveKnownChat(sub)) {
         await sensSink.say(`用法：\`${bridge.trigger} bind ${sub} <项目|路径>\` 或 \`${bridge.trigger} bind ${sub} unbind\``);

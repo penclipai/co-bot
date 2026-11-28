@@ -3,7 +3,7 @@
  */
 import { formatImContextBlock, sanitizeExternalMentions } from '../core/chat-context.ts';
 import { attachBotBadge, detectInternalOpsLeak, formatExternalBotPrefix } from '../core/security.ts';
-import { clip } from '../format.ts';
+import { clip, mdSplit } from '../format.ts';
 import type { ChannelAction, ChatType, ChatsMode } from '../types.ts';
 import type { OpenMausBotBridge } from './bridge.ts';
 import { formatDelegationResponse } from './delegation.ts';
@@ -219,7 +219,9 @@ export function resolvePrivateDraft(
 ): PrivateDraft | null {
   const cutoff = bridge.now() - (Number(bridge.draftTtlMs) || 30 * 60_000);
   for (const [k, v] of bridge.privateDrafts) {
-    if ((v.createdAt || 0) < cutoff) bridge.privateDrafts.delete(k);
+    if ((v.createdAt || 0) < cutoff && !(v.confirming && v.confirming.expiresAt > bridge.now())) {
+      bridge.privateDrafts.delete(k);
+    }
   }
   if (draftId) {
     return bridge.privateDrafts.get(String(draftId)) ?? null;
@@ -381,6 +383,19 @@ export async function confirmSendBack(bridge: OpenMausBotBridge, targetRef?: str
     await bridge.say(`⌛ 待发回草稿已超时，请引用私密草稿重新发送 \`${bridge.trigger} sendback\`。`);
     return null;
   }
+  if (bridge.inFlightSendBackIds.has(hit.key)) return null;
+  bridge.inFlightSendBackIds.add(hit.key);
+  try {
+    return await executeConfirmSendBack(bridge, hit);
+  } finally {
+    bridge.inFlightSendBackIds.delete(hit.key);
+  }
+}
+
+async function executeConfirmSendBack(
+  bridge: OpenMausBotBridge,
+  hit: { key: string; entry: PendingSendBack },
+): Promise<string | null> {
   const pending = hit.entry;
   const { draft, text, useBotPrefix } = pending;
   const ref = pending.inboxRef ?? draft.inboxRef;
@@ -440,13 +455,23 @@ export async function confirmSendBack(bridge: OpenMausBotBridge, targetRef?: str
       expiresAt: nowTs + 30 * 60_000,
     });
   }
-  const sentId = await bridge.say(
-    safeBody,
-    { targetChatId: draft.originChatId },
-    draft.replyToImMsgId,
-    null,
-    { noBuffer: true, ...(draft.mentions?.length ? { mentions: draft.mentions } : {}) },
-  );
+  const maxChars = Number(bridge.channelCaps()?.maxChars) || 0;
+  const parts = maxChars > 0 && safeBody.length > maxChars ? mdSplit(safeBody, maxChars) : [safeBody];
+  let firstSentId: string | null = null;
+  let lastSentId: string | null = null;
+  for (let i = 0; i < parts.length; i += 1) {
+    const sid = await bridge.say(
+      parts[i],
+      { targetChatId: draft.originChatId },
+      i === 0 ? draft.replyToImMsgId : null,
+      null,
+      { noBuffer: true, ...(i === 0 && draft.mentions?.length ? { mentions: draft.mentions } : {}) },
+    );
+    if (!sid) break;
+    if (!firstSentId) firstSentId = sid;
+    lastSentId = sid;
+  }
+  const sentId = firstSentId;
   if (!sentId) {
     if (pendingFpId) bridge.pendingFollowUps.delete(pendingFpId);
     bridge.draftStore.extendConfirming(hit.key, bridge.now() + 2 * 60_000);
@@ -458,7 +483,7 @@ export async function confirmSendBack(bridge: OpenMausBotBridge, targetRef?: str
   recordClosedInboxRef(bridge, ref, `发回「${draft.originChatName || draft.originChatId}」`);
   if (pendingFpId) {
     const fp = bridge.pendingFollowUps.get(pendingFpId);
-    if (fp) fp.askMsgId = sentId;
+    if (fp) fp.askMsgId = lastSentId || sentId;
   }
   bridge.recordOutboundToContext(draft.originChatId, {
     id: sentId,

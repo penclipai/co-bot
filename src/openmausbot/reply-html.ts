@@ -25,14 +25,27 @@ export interface BuildReplyHtmlOptions {
   generatedAt?: number;
 }
 
-const FENCE_OPEN_RE = /^\s*(```+|~~~+)\s*([\w-]*)\s*$/;
+function parseFenceOpen(line: string): { ch: string; len: number; lang: string } | null {
+  const bm = /^\s*(`{3,})\s*([^`\n]*)$/.exec(line);
+  if (bm) return { ch: '`', len: bm[1].length, lang: bm[2].trim().split(/\s+/)[0] || '' };
+  const tm = /^\s*(~{3,})\s*([^\n]*)$/.exec(line);
+  if (tm) return { ch: '~', len: tm[1].length, lang: tm[2].trim().split(/\s+/)[0] || '' };
+  return null;
+}
+
+function isFenceClose(line: string, ch: string, len: number): boolean {
+  const m = /^\s*(`{3,}|~{3,})\s*$/.exec(line);
+  return Boolean(m && m[1][0] === ch && m[1].length >= len);
+}
+
 const TABLE_HEAD_RE = /^\s*\|.*\|\s*$/;
 const TABLE_SEP_RE = /^\s*\|?\s*:?-{2,}[-|:\s]*$/;
 
 function stripInlineMdForTitle(raw: string): string {
   return raw
-    .replace(/\\([\\`*_[\]<>|#])/g, '$1')
-    .replace(/`([^`\n]+)`/g, '$1')
+    .replace(/`([^`\n]+)`|\\([\\`*_[\]<>|#])/g, (_, code: string | undefined, esc: string | undefined) => (
+      code !== undefined ? code : (esc ?? '')
+    ))
     .replace(/\[([^\]\n]+)\]\(https?:\/\/[^\s)]+\)/g, '$1')
     .replace(/\*\*(.+?)\*\*/g, '$1')
     .replace(/__([^_\n]+)__/g, '$1')
@@ -47,15 +60,18 @@ export function extractMarkdownTitle(markdown: string): string {
   const lines = String(markdown ?? '').replace(/\r\n?/g, '\n').split('\n');
   let inFence: { ch: string; len: number } | null = null;
   for (const line of lines) {
-    const fm = FENCE_OPEN_RE.exec(line);
-    if (fm) {
-      const ch = fm[1][0];
-      const len = fm[1].length;
-      if (!inFence) inFence = { ch, len };
-      else if (ch === inFence.ch && len >= inFence.len && !fm[2]) inFence = null;
+    if (!inFence) {
+      const fo = parseFenceOpen(line);
+      if (fo) {
+        inFence = { ch: fo.ch, len: fo.len };
+        continue;
+      }
+    } else if (isFenceClose(line, inFence.ch, inFence.len)) {
+      inFence = null;
+      continue;
+    } else {
       continue;
     }
-    if (inFence) continue;
     const hm = /^(#{1,2})\s+(.+?)\s*#*\s*$/.exec(line);
     if (hm) {
       const clean = stripInlineMdForTitle(hm[2]);
@@ -73,19 +89,19 @@ function analyzeMarkdownStructure(markdown: string): { headings: number; hasTabl
   let hasListOrCode = false;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    const fm = FENCE_OPEN_RE.exec(line);
-    if (fm) {
-      const ch = fm[1][0];
-      const len = fm[1].length;
-      if (!inFence) {
-        inFence = { ch, len };
+    if (!inFence) {
+      const fo = parseFenceOpen(line);
+      if (fo) {
+        inFence = { ch: fo.ch, len: fo.len };
         hasListOrCode = true;
-      } else if (ch === inFence.ch && len >= inFence.len && !fm[2]) {
-        inFence = null;
+        continue;
       }
+    } else if (isFenceClose(line, inFence.ch, inFence.len)) {
+      inFence = null;
+      continue;
+    } else {
       continue;
     }
-    if (inFence) continue;
     if (/^#{1,3}\s+\S/.test(line)) headings += 1;
     if (/^\s*(?:[-*+]|\d+[.)])\s+\S/.test(line)) hasListOrCode = true;
     if (!hasTable && i + 1 < lines.length && TABLE_HEAD_RE.test(line) && TABLE_SEP_RE.test(lines[i + 1])) {
@@ -127,8 +143,9 @@ function renderInline(src: string): string {
   const keep: string[] = [];
   const hold = (html: string): string => `\u0000${keep.push(html) - 1}\u0000`;
   let s = src
-    .replace(/\\([\\`*_[\]<>|#])/g, (_, c: string) => hold(escapeHtml(c)))
-    .replace(/`([^`\n]+)`/g, (_, c: string) => hold(`<code>${escapeHtml(c)}</code>`))
+    .replace(/`([^`\n]+)`|\\([\\`*_[\]<>|#])/g, (_, code: string | undefined, esc: string | undefined) => (
+      code !== undefined ? hold(`<code>${escapeHtml(code)}</code>`) : hold(escapeHtml(esc ?? ''))
+    ))
     .replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, t: string, u: string) => (
       hold(`<a href="${escapeHtml(u)}" target="_blank" rel="noopener noreferrer">${escapeHtml(t)}</a>`)
     ))
@@ -156,9 +173,16 @@ function splitTableCells(row: string): string[] {
   let inCode = false;
   for (let j = 0; j < trimmed.length; j += 1) {
     const ch = trimmed[j];
-    if (ch === '\\' && !inCode && j + 1 < trimmed.length) {
-      cur += ch + trimmed[++j];
-      continue;
+    if (ch === '\\' && j + 1 < trimmed.length) {
+      if (inCode && trimmed[j + 1] === '|') {
+        cur += '|';
+        j += 1;
+        continue;
+      }
+      if (!inCode) {
+        cur += ch + trimmed[++j];
+        continue;
+      }
     }
     if (ch === '`') {
       inCode = !inCode;
@@ -216,16 +240,13 @@ export function renderMarkdownToHtml(markdown: string): RenderedMarkdownHtml {
     let i = 0;
     while (i < lines.length) {
       const l = lines[i];
-      const fm = FENCE_OPEN_RE.exec(l);
-      if (fm) {
+      const fo = parseFenceOpen(l);
+      if (fo) {
         flushPara();
-        const fChar = fm[1][0];
-        const fLen = fm[1].length;
-        const lang = fm[2];
-        const closeRe = new RegExp(`^\\s*\\${fChar}{${fLen},}\\s*$`);
+        const { ch: fChar, len: fLen, lang } = fo;
         const body: string[] = [];
         i += 1;
-        while (i < lines.length && !closeRe.test(lines[i])) {
+        while (i < lines.length && !isFenceClose(lines[i], fChar, fLen)) {
           body.push(lines[i]);
           i += 1;
         }

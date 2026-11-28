@@ -54,33 +54,42 @@ export async function drainOutboundQueue(bridge: OpenMausBotBridge, timeoutMs = 
 }
 
 export async function flushOutboundBuffer(bridge: OpenMausBotBridge): Promise<number> {
+  if (bridge.flushingOutboundPromise) return bridge.flushingOutboundPromise;
   if (isTransportDisconnected(bridge) || !bridge.disconnectedBuffer.length) return 0;
-  const now = bridge.now();
-  const items = bridge.disconnectedBuffer.splice(0).filter((it) => it.expiresAt > now);
-  let replayed = 0;
-  for (let i = 0; i < items.length; i += 1) {
-    const it = items[i];
-    if (isTransportDisconnected(bridge)) {
-      for (const rem of items.slice(i)) bufferOutboundItem(bridge, rem);
-      break;
+  const run = (async (): Promise<number> => {
+    const now = bridge.now();
+    const items = bridge.disconnectedBuffer.splice(0).filter((it) => it.expiresAt > now);
+    let replayed = 0;
+    for (let i = 0; i < items.length; i += 1) {
+      const it = items[i];
+      if (isTransportDisconnected(bridge)) {
+        for (const rem of items.slice(i)) if (rem.expiresAt > now) bufferOutboundItem(bridge, rem);
+        break;
+      }
+      const sid = await bridge.say(it.text, it.route, it.replyTo, it.actions, {
+        chatId: it.chatId,
+        noBuffer: true,
+        ...(it.mentions?.length ? { mentions: it.mentions } : {}),
+      });
+      if (sid != null) {
+        replayed += 1;
+        bridge.outboundReplayed += 1;
+      } else {
+        for (const rem of items.slice(i)) if (rem.expiresAt > now) bufferOutboundItem(bridge, rem);
+        break;
+      }
     }
-    const sid = await bridge.say(it.text, it.route, it.replyTo, it.actions, {
-      chatId: it.chatId,
-      noBuffer: true,
-      ...(it.mentions?.length ? { mentions: it.mentions } : {}),
-    });
-    if (sid != null) {
-      replayed += 1;
-      bridge.outboundReplayed += 1;
-    } else if (isTransportDisconnected(bridge)) {
-      for (const rem of items.slice(i)) bufferOutboundItem(bridge, rem);
-      break;
+    if (replayed > 0) {
+      bridge.emitTelemetry('outbound_replayed', { summary: `replayed=${replayed}` });
     }
+    return replayed;
+  })();
+  bridge.flushingOutboundPromise = run;
+  try {
+    return await run;
+  } finally {
+    if (bridge.flushingOutboundPromise === run) bridge.flushingOutboundPromise = null;
   }
-  if (replayed > 0) {
-    bridge.emitTelemetry('outbound_replayed', { summary: `replayed=${replayed}` });
-  }
-  return replayed;
 }
 
 export async function sendBridgeText(
@@ -106,7 +115,7 @@ export async function sendBridgeText(
     ? { text: formatted, redacted: false, hits: [], totalHits: 0 }
     : scanAndRedactOutbound(formatted);
   const body = scan.text;
-  bridge.rememberEcho(body);
+  bridge.rememberEcho(body, chatId);
   const msgRoute = route && 'botId' in route ? route : null;
   const senderName = msgRoute?.botName
     ? bridge.displayBotName(msgRoute.botId, msgRoute.botName, { isGroup: Boolean(msgRoute.isGroup) })
@@ -120,6 +129,9 @@ export async function sendBridgeText(
     ...(senderName ? { senderName } : {}),
   };
 
+  if (!extra?.noBuffer && bridge.flushingOutboundPromise) {
+    await bridge.flushingOutboundPromise.catch(() => {});
+  }
   return enqueueOutboundTask(bridge, chatId, async () => {
     if (!extra?.noBuffer && isTransportDisconnected(bridge)) {
       bufferOutboundItem(bridge, {

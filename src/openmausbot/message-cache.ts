@@ -127,20 +127,25 @@ export class BridgeMessageCache {
     }
   }
 
-  rememberEcho(text: string): void {
+  rememberEcho(text: string, chatId?: string | null): void {
     const key = normText(text);
     if (!key) return;
     const now = this.#now();
-    this.recent.set(key, now);
+    const cid = String(chatId ?? '').trim();
+    const scope = cid ? scopedMsgKey(cid, key) : key;
+    this.recent.set(scope, now);
     for (const [k, at] of this.recent) if (now - at > ECHO_TTL_MS) this.recent.delete(k);
   }
 
-  isEcho(text: string, outPrefix = ''): boolean {
+  isEcho(text: string, outPrefix = '', chatId?: string | null): boolean {
     if (outPrefix && text.startsWith(outPrefix.trim())) return true;
     if (hasBotBadgePrefix(text)) return true;
     const now = this.#now();
     for (const [k, at] of this.recent) if (now - at > ECHO_TTL_MS) this.recent.delete(k);
-    return this.recent.has(normText(text));
+    const key = normText(text);
+    if (!key) return false;
+    const cid = String(chatId ?? '').trim();
+    return Boolean((cid && this.recent.has(scopedMsgKey(cid, key))) || this.recent.has(key));
   }
 
   isPendingOutFile(att: Partial<InboundAttachment> | null | undefined): boolean {

@@ -9,7 +9,7 @@ import type { ChatType, InboundEvent } from '../types.ts';
 import type { OpenMausBotBridge } from './bridge.ts';
 import { isExternalChatAllowed } from './chat-manager.ts';
 import { formatDelegationRequest, generateDelegationId } from './delegation.ts';
-import { recordClosedInboxRef } from './inbox.ts';
+import { allocateInboxRef, recordClosedInboxRef } from './inbox.ts';
 import {
   inQuietHours,
   parseInlineTriggerMention,
@@ -54,7 +54,7 @@ export function buildExternalChatCtx(
     chatType,
     chatName: chatName || bridge.externalChatMeta.get(chatId)?.name || '',
     replyChatId,
-    controlChatId: !isSelfChat && bridge.chats.routeControlsToSelf !== false && bridge.selfChat ? bridge.selfChat : replyChatId,
+    controlChatId: !isSelfChat && bridge.chats.routeControlsToSelf !== false ? (bridge.selfChat || '') : replyChatId,
     replyToImMsgId: !isSelfChat && !privateReply ? mid : null,
     originQuoteId: ev?.replyTo != null ? String(ev.replyTo) : null,
     privateReply: Boolean(!isSelfChat && privateReply),
@@ -77,6 +77,7 @@ export async function sendDelegation(
   if (!sentId) return { ok: false, error: '消息发送失败，请检查通道连接' };
   bridge.delegations.trackOutbound({
     id,
+    inboxRef: allocateInboxRef(bridge),
     targetChatId: targetChat.id,
     targetChatName: targetChat.name || targetChat.id,
     project,
@@ -127,6 +128,7 @@ export async function resolveBotTarget(
   mention: string,
   isDefault: boolean,
   ev: InboundEvent,
+  { allowMentionsMeFallback = true }: { allowMentionsMeFallback?: boolean } = {},
 ): Promise<{ targetBot: OmbTargetBot | null; isDefault: boolean }> {
   let targetBot: OmbTargetBot | null;
   let resolvedDefault = isDefault;
@@ -139,7 +141,7 @@ export async function resolveBotTarget(
       if (grp) targetBot = { ...grp, isGroup: true };
     }
     // 原生 IM `@自己` 触发时（mentionsMe=true），回退路由到默认主 Bot
-    if (!targetBot && ev?.mentionsMe) {
+    if (!targetBot && allowMentionsMeFallback && ev?.mentionsMe) {
       resolvedDefault = true;
       targetBot = await bridge.client.resolveBot('');
     }
@@ -157,14 +159,14 @@ export async function resolveExplicitTrigger(
 ): Promise<{ parsed: MentionParseResult | null; targetBot: OmbTargetBot | null }> {
   const parsed = parseStartMention(rawText, bridge.trigger, triggerAliases, knownNames);
   if (parsed) {
-    const resolved = await resolveBotTarget(bridge, parsed.mention, parsed.isDefault, ev);
+    const resolved = await resolveBotTarget(bridge, parsed.mention, parsed.isDefault, ev, { allowMentionsMeFallback: false });
     if (resolved.targetBot) {
       return { parsed: { ...parsed, isDefault: resolved.isDefault }, targetBot: resolved.targetBot };
     }
   }
   const inlineParsed = parseInlineTriggerMention(rawText, bridge.trigger, triggerAliases, knownNames);
   if (inlineParsed) {
-    const resolved = await resolveBotTarget(bridge, inlineParsed.mention, inlineParsed.isDefault, ev);
+    const resolved = await resolveBotTarget(bridge, inlineParsed.mention, inlineParsed.isDefault, ev, { allowMentionsMeFallback: false });
     if (resolved.targetBot) {
       return { parsed: { ...inlineParsed, isDefault: resolved.isDefault }, targetBot: resolved.targetBot };
     }
@@ -172,10 +174,30 @@ export async function resolveExplicitTrigger(
   if (Array.isArray(ev?.mentions) && ev.mentions.length) {
     const structParsed = parseStructuredBotMention(rawText, ev.mentions, bridge.trigger, triggerAliases, knownNames);
     if (structParsed) {
-      const resolved = await resolveBotTarget(bridge, structParsed.mention, structParsed.isDefault, ev);
+      const resolved = await resolveBotTarget(bridge, structParsed.mention, structParsed.isDefault, ev, { allowMentionsMeFallback: false });
       if (resolved.targetBot) {
         return { parsed: { ...structParsed, isDefault: resolved.isDefault }, targetBot: resolved.targetBot };
       }
+    }
+  }
+  if (ev?.mentionsMe && parsed) {
+    const nonSelfMentioned = Array.isArray(ev.mentions) && ev.mentions.some((m) => {
+      if (!m || m.isSelf || m.isAll) return false;
+      const label = String(m.name || '').replace(/^@/, '').trim().toLowerCase();
+      return Boolean(label && label === parsed.mention.toLowerCase());
+    });
+    if (nonSelfMentioned) {
+      const targetBot = await bridge.client.resolveBot('');
+      if (targetBot) {
+        return {
+          parsed: { mention: bridge.trigger, bang: false, bodyText: rawText.trim(), isDefault: true, atStart: false },
+          targetBot,
+        };
+      }
+    }
+    const resolved = await resolveBotTarget(bridge, parsed.mention, parsed.isDefault, ev, { allowMentionsMeFallback: true });
+    if (resolved.targetBot) {
+      return { parsed: { ...parsed, isDefault: resolved.isDefault }, targetBot: resolved.targetBot };
     }
   }
   return { parsed: null, targetBot: null };

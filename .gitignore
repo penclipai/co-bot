@@ -11,3 +11,5 @@ plugins/*
 !plugins/README.md
 !plugins/_*.ts
 *.log
+# 本地审计决策日志（工作过程产物，默认不入库）
+.audit/

@@ -229,6 +229,10 @@ export class WebSimTransport {
 
     web.route('GET', '/events', ({ req, res }) => {
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
       res.write(': ok\n\n'); // 历史为空时也立即冲刷响应头，避免 fetch/EventSource 首包等待心跳
       res.write(`data: ${JSON.stringify({ kind: 'history_start' })}\n\n`);
       for (const m of this.history) res.write(`data: ${JSON.stringify(m)}\n\n`);
@@ -542,7 +546,8 @@ export class WebSimTransport {
     let end = scoped.length;
     if (beforeMsgId) {
       const idx = scoped.findIndex((m) => String(m.id) === String(beforeMsgId));
-      if (idx >= 0) end = idx;
+      if (idx < 0) return [];
+      end = idx;
     }
     const max = Math.max(1, Math.min(100, Number(limit) || 30));
     return scoped.slice(Math.max(0, end - max), end).map((m) => this.#toInboundEvent(m)).filter((x): x is InboundEvent => x !== null);

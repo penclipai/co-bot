@@ -73,15 +73,25 @@ async function handleDefaultCommand(
   }
 
   if (/^(?:stop|停止)$/.test(low)) {
+    const extActive = extCtx
+      ? [...bridge.activeTurns.values()].find((t) => t.chatCtx?.originChatId === extCtx.originChatId)
+      : null;
+    const mapped = extCtx && bridge.chats.isolateThreadsByChat !== false && targetBot
+      ? bridge.chatThreads.get(`${extCtx.originChatId}:${targetBot.id}`)
+      : null;
+    if (extCtx && bridge.chats.isolateThreadsByChat !== false && !quotedRoute && !extActive && !mapped) {
+      await sensSink.say('ℹ️ 当前会话暂无运行中的任务。');
+      return true;
+    }
     const scoped = targetBot ? {
       botId: targetBot.id,
       botName: targetBot.name,
-      threadId: targetBot.threadId,
+      threadId: mapped?.threadId ?? targetBot.threadId,
       isGroup: Boolean(targetBot.isGroup),
       ...(extCtx ? { originChatId: extCtx.originChatId } : {}),
     } : null;
     const rawTarget = extCtx
-      ? (quotedRoute ?? [...bridge.activeTurns.values()].find((t) => t.chatCtx?.originChatId === extCtx.originChatId) ?? scoped)
+      ? (quotedRoute ?? extActive ?? scoped)
       : (quotedRoute ?? [...bridge.activeTurns.values()].filter((t) => !t.chatCtx?.isExternal).at(-1) ?? bridge.focus ?? scoped);
     const target = rawTarget && extCtx && !('originChatId' in rawTarget && rawTarget.originChatId)
       ? { ...rawTarget, originChatId: extCtx.originChatId }
@@ -184,12 +194,23 @@ export async function handleCommand(
 
   if (!isDefault) {
     if (/^(?:stop|停止)$/i.test(raw)) {
+      const extActive = extCtx
+        ? [...bridge.activeTurns.values()].find((t) => t.chatCtx?.originChatId === extCtx.originChatId && t.botId === activeTarget.id)
+        : null;
+      const mapped = extCtx && bridge.chats.isolateThreadsByChat !== false
+        ? bridge.chatThreads.get(`${extCtx.originChatId}:${activeTarget.id}`)
+        : null;
+      if (extCtx && bridge.chats.isolateThreadsByChat !== false && !quotedRoute && !extActive && !mapped) {
+        await sensSink.say('ℹ️ 当前会话暂无运行中的任务。');
+        return true;
+      }
       try {
         await stopTarget(bridge, {
           botId: activeTarget.id,
           botName: activeTarget.name,
-          threadId: activeTarget.threadId,
+          threadId: mapped?.threadId ?? activeTarget.threadId,
           isGroup,
+          ...(extCtx ? { originChatId: extCtx.originChatId } : {}),
         }, sensSink, { isExternal });
       } catch (e) {
         await sensSink.say(`❌ 操作失败：${formatOmbError(e)}`);
