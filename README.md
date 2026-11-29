@@ -8,9 +8,9 @@
 
 - **顺手的 IM 协作入口**：支持自聊、`@<Bot名>` / `@<群名>` 多 Bot 协作、120s 短时续聊、引用跨线程接力、交互卡片及语音/图片/文件互通。
 - **外部群防干扰与隔离**：默认仅本人可触发，每个外部会话隔离独立 Thread；支持 `@bot!` / `sendback` 私密起草确认、出站 `@` 防误艾特与撤回擦除。
-- **确定性安全边界（`v0.5`）**：出站正文与文本/`.md` 附件自动脱敏，外部回复前置 `🤖 ` 标识，配合 `<im-context>` 防注入围栏与 `@bot bind` 目录边界。
+- **确定性安全边界（`v0.5` ~ `v0.7.1+`）**：出站正文与文本/`.md`/`.html` 附件先脱敏后落盘，外部回复前置 `🤖 ` 标识，配合 `<im-context>` / `<external-followup-reply>` 防注入围栏、`@bot bind` 目录边界及未学习 `selfChatId` fail-closed 护栏。
 - **团队协同与 C2C 委托（`v0.6`～`v0.7`）**：支持 `sharedContextDir` 共享目录指针、两级外部白名单同事只读协助（`confirm_in_self` / `auto_readonly`）及极简 2 态异步委托。
-- **本地诊断与容错**：内置 `/sim` 模拟器、`/debug` 本地诊断与脱敏诊断包导出、停滞看门狗及断线缓冲重放。
+- **富文本长报告与高可用容错**：超长回复按 `longReplyFormat`（默认 `auto`）智能生成零脚本可交互 `.html` 报告或 `.md` 原文；内置 `/sim` 模拟器、`/debug` 诊断与管理台、脱敏诊断包导出、停滞看门狗、出站串行化及崩溃重启状态对账恢复。
 
 ## 运行要求
 
@@ -32,9 +32,9 @@ npm run verify              # 一键全量校验：tsc 类型检查 + ESLint + �
 
 ## 接入真实 IM
 
-1. 阅读 [内网 IM 通道接入协议规范](./docs/IM_PROTOCOL.md)，复制 [im-plugin.example.ts](./im-plugin.example.ts) 为根目录 `im-plugin.ts`（已忽略提交；亦可使用 `.js`/`.mjs` 或放到 `plugins/`），实现 `start`、`send`（含 `mentions`）及可选媒体/`getMessage`/`getHistory`/`notify` 钩子。
-2. 在 `config.json` 配置 `"channel": { "use": "./im-plugin.ts", "options": { "selfId": "<用户ID>", "selfChatId": "" } }`。
-3. 运行契约与收发验证：`npm run channel:test -- --dry --strict` 与 `--strict --wait 30 --expect-events 3 --send "hello" --check-file --check-history`。
+1. 阅读 [内网 IM 通道接入协议规范](./docs/IM_PROTOCOL.md)，复制 [plugins/_im-plugin.example.ts](./plugins/_im-plugin.example.ts) 为 `plugins/my-im.ts`（已被 `.gitignore` 忽略且相对路径 `./` / `../src` 开箱即用；亦兼容复制为根目录 `./im-plugin.ts`），实现 `start`、`send`（含 `mentions`）及可选媒体/`getMessage`/`getHistory`/`notify` 钩子。
+2. 在 `config.json` 配置 `"channel": { "use": "my-im", "options": { "selfId": "<用户ID>", "selfChatId": "" } }`（`plugins/` 仅有单一通道插件时也可设为 `"auto"`；若放在根目录则写 `"./im-plugin.ts"`）。
+3. 运行契约与收发验证：`npm run channel:test -- --channel my-im --dry --strict` 与 `--strict --wait 30 --expect-events 3 --send "hello" --check-file --check-history`。
 
 ## 项目结构
 
@@ -43,12 +43,13 @@ src/core/            微内核、通道契约、上下文存储、出站脱敏�
 src/openmausbot/     OpenMausBot 客户端、桥接核心与入站/派发/投递/队列/C2C 委托模块
 src/plugins/         内置插件装配层（extensions、web、channel-sim、channel-loader、im-context、openmausbot、inspector）
 src/im/ & src/web/   Web 模拟器传输层与本地 HTTP 服务（127.0.0.1）
+plugins/             用户外置通道与扩展插件目录（内置 _*.example.ts 模板；与 src/plugins/ 内置装配层区分）
 scripts/             CLI 工具链（daemon、service、omb、check、pair、channel-test）
 public/              /sim 模拟器、/debug 诊断台与 Markdown 预览静态页
+.agents/skills/      仓库内置工程验证技能（verify-cobot、formal-verify-cobot）
 docs/                使用指南、IM 协议规范、排障、路线图与完备性形式化推导（FORMAL_COMPLETENESS.md）
 test/                Node 内置测试套件与共享 Mock 辅助模块
 config.example.json  最小化示例配置
-im-plugin.example.ts 通用 IM 通道插件模板（TypeScript）
 ```
 
 ## 相关文档

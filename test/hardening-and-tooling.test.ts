@@ -17,8 +17,15 @@ import { OpenMausBotBridge } from '../src/openmausbot/bridge.ts';
 import { handleCommand } from '../src/openmausbot/commands.ts';
 import { handleSseEvent, pruneExpiredQueues } from '../src/openmausbot/dispatch.ts';
 import { getCachedBotRoster, refreshMultiBot } from '../src/openmausbot/thread-manager.ts';
+import { loadChannelPlugin } from '../src/plugins/channel-loader.ts';
 import { extensionsPlugin } from '../src/plugins/extensions.ts';
-import type { HooksExtensionService, InboundEvent, KernelPlugin, TelemetryEvent } from '../src/types.ts';
+import type {
+  CommandRegistryService,
+  HooksExtensionService,
+  InboundEvent,
+  KernelPlugin,
+  TelemetryEvent,
+} from '../src/types.ts';
 import { WebServer } from '../src/web/server.ts';
 import { makeMockHarness, makeMockTransport } from './helpers/mock-im-context.ts';
 
@@ -205,11 +212,17 @@ test('check.ts：部署安全基线审计与零三方运行时依赖审计', () 
   assert.ok(zeroDeps.filesScanned >= 30);
 });
 
-test('plugin-loader 忽略 *.example.*，且两份内网模板可干净接入 Kernel', async () => {
+test('plugin-loader 忽略 *.example.*，且四份内置模板可干净接入 Kernel 与 ChannelLoader', async () => {
   const disc = await discoverPlugins(path.resolve('plugins'), { logger: { warn: () => {} } });
   const names = new Set(disc.plugins.map((p) => p.name));
+  assert.equal(names.has('custom-im'), false);
+  assert.equal(names.has('example-extension'), false);
   assert.equal(names.has('custom-redactor'), false);
   assert.equal(names.has('audio-transcriber'), false);
+
+  const loadedIm = await loadChannelPlugin({ channel: { use: './plugins/_im-plugin.example.ts', options: {} } });
+  assert.equal(loadedIm.resolvedName, 'custom-im');
+  assert.equal(loadedIm.plugin.kind, 'channel');
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cobot-example-plugins-'));
   const origFetch = globalThis.fetch;
@@ -221,6 +234,7 @@ test('plugin-loader 忽略 *.example.*，且两份内网模板可干净接入 Ke
       headers: { 'content-type': 'application/json' },
     });
 
+    const extMod = await import(pathToFileURL(path.resolve('plugins/_extension.example.ts')).href) as KernelPlugin;
     const redactorMod = await import(pathToFileURL(path.resolve('plugins/_custom-redactor.example.ts')).href) as KernelPlugin;
     const asrMod = await import(pathToFileURL(path.resolve('plugins/_audio-transcriber.example.ts')).href) as KernelPlugin;
 
@@ -228,11 +242,15 @@ test('plugin-loader 忽略 *.example.*，且两份内网模板可干净接入 Ke
     cfg.plugins['audio-transcriber'] = { endpoint: 'http://asr.internal/v1/transcribe', timeoutMs: 2000 };
     const kernel = new Kernel({ config: cfg, logger: { warn: () => {}, error: () => {} } });
     kernel.use(extensionsPlugin);
+    kernel.use(extMod);
     kernel.use(redactorMod);
     kernel.use(asrMod, { endpoint: 'http://asr.internal/v1/transcribe', timeoutMs: 2000 });
     await kernel.start();
 
     try {
+      const commands = kernel.get<CommandRegistryService>('commands');
+      assert.equal(commands.list().some((c) => c.name === 'ping'), true);
+
       const scanned = scanAndRedactOutbound('工号 EMP-123456 凭证 INTRA-TOK-abcdef1234');
       assert.ok(scanned.text.includes('[EMP-REDACTED]'));
       assert.ok(scanned.text.includes('[INTRA-TOKEN-REDACTED]'));

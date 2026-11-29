@@ -2,21 +2,22 @@
  * 通用 IM 通道插件示例（支持本地 IM IPC，也可作为飞书 / 企微 / 钉钉 / Telegram 适配模板）：
  *
  * 使用方法：
- *   1. 复制为根目录下的 im-plugin.ts（或 im-plugin.js，均已在 .gitignore 忽略，不入库）
+ *   1. 复制为 `plugins/my-im.ts`（`plugins/` 下的用户插件已在 .gitignore 与 eslint 中忽略，不入库；亦兼容根目录 `./im-plugin.ts`）
  *   2. 在 TODO 处接入你现有的本地 IM IPC 收发方法（与底层协议解耦）
  *   3. 在 config.json 中配置：
  *      {
  *        "channel": {
- *          "use": "./im-plugin.ts",
+ *          "use": "my-im",
  *          "options": {
  *            "selfId": "<你在 IM 的用户 id>",
  *            "selfChatId": ""
  *          }
  *        }
  *      }
+ *      （若 `plugins/` 下只有这 1 个通道插件，也可配置 `"use": "auto"` 自动发现）
  *   4. 运行契约自检与收发联调：
- *      npm run channel:test -- --dry
- *      npm run channel:test -- --wait 15 --send "hello" --check-file
+ *      npm run channel:test -- --channel my-im --dry --strict
+ *      npm run channel:test -- --channel my-im --strict --wait 15 --send "hello" --check-file
  */
 import {
   createInboundMessage,
@@ -24,14 +25,14 @@ import {
   decodeScopedChatId,
   defineChannelPlugin,
   encodeScopedChatId,
-} from './src/core/channel-contract.ts';
+} from '../src/core/channel-contract.ts';
 import type {
   ChannelDownloadContext,
   ChannelSendFileInput,
   ChannelSendOptions,
   ChannelStartContext,
   InboundAttachment,
-} from './src/types.ts';
+} from '../src/types.ts';
 
 interface CustomImOptions extends Record<string, unknown> {
   selfId?: string;
@@ -129,7 +130,7 @@ export default defineChannelPlugin<CustomImOptions>({
         void ctx;
         void onEvent;
         void onDisconnect;
-        throw new Error('im-plugin 尚未填写 TODO（参考 im-plugin.example.ts）');
+        throw new Error('im-plugin 尚未填写 TODO（参考 plugins/_im-plugin.example.ts）');
       },
 
       async send(chatId: string, text: string, { chatType, replyTo, mentions }: ChannelSendOptions = {}) {

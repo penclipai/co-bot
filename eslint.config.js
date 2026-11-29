@@ -54,6 +54,8 @@ export default [
       'config.json',
       'im-plugin.js',
       'im-plugin.ts',
+      'plugins/*',
+      '!plugins/_*.ts',
     ],
   },
   {

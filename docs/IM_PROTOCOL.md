@@ -1,17 +1,17 @@
 # `co-bot` 内网 IM 通道接入协议规范
 
-> 本文档定义外部或内网 IM 网关/插件接入 `co-bot` 的标准协议契约。内网适配端只需实现 [im-plugin.example.ts](../im-plugin.example.ts) 约定的接口并投递标准事件（或扁平 `FlatMessage`），即可无缝复用 `co-bot` 的隔离 Thread 路由、统一转发、按需全文/翻页拉取、出站脱敏与 `@同事` 追问确认闭环。
+> 本文档定义外部或内网 IM 网关/插件接入 `co-bot` 的标准协议契约。内网适配端只需实现 [plugins/_im-plugin.example.ts](../plugins/_im-plugin.example.ts) 约定的接口并投递标准事件（或扁平 `FlatMessage`），即可无缝复用 `co-bot` 的隔离 Thread 路由、统一转发、按需全文/翻页拉取、出站脱敏与 `@同事` 追问确认闭环。
 
 ---
 
 ## 一、接入方式与加载规范
 
 1. **插件入口**：通过 [channel-contract.ts](../src/core/channel-contract.ts) 导出的 `defineChannelPlugin(spec)` 定义插件（支持 `.ts` / `.js` / `.mjs`，Node >= 24 原生加载 TypeScript）：
-   - **根目录单文件模式**：放在仓库根目录 `im-plugin.ts`（已加入 `.gitignore`），在 `config.json` 配置：
+   - **`plugins/` 目录模式（推荐）**：复制模板为 `plugins/my-im.ts`（或子目录 `plugins/my-im/index.ts`，已加入 `.gitignore`），在 `config.json` 配置 `"channel": { "use": "my-im" }`（`plugins/` 下仅有单一通道插件时也可设 `"use": "auto"` 自动发现；通道插件变更需重启生效，非通道扩展插件支持 `/api/debug/action` `reload_plugin` 热重载）：
      ```json
      {
        "channel": {
-         "use": "./im-plugin.ts",
+         "use": "my-im",
          "options": {
            "selfId": "<本人在 IM 中的真实用户 ID>",
            "selfChatId": "<自聊会话 ID，可留空由首条自聊消息自动学习>",
@@ -20,7 +20,7 @@
        }
      }
      ```
-   - **目录插件模式**：放到 `pluginsDir`（默认 `./plugins`）子目录下并声明 `kind: 'channel'`；当 `config.channel.use` 为 `'auto'` 时自动发现加载（通道插件变更需重启生效，非通道扩展插件支持 `/api/debug/action` `reload_plugin` 热重载）。
+   - **根目录单文件兼容模式**：也支持放在仓库根目录 `./im-plugin.ts`（已加入 `.gitignore`），此时在 `config.json` 中将 `"use"` 改为 `"./im-plugin.ts"`。
 2. **托管运行时行为**：`ManagedChannel` 会自动接管以下能力，插件无需重复实现：
    - 断线指数退避重连（`reconnectDelayMs = 2000ms` 至 `maxReconnectDelayMs = 30000ms`）；
    - `selfChatId` 自动学习（首条 `chat.type === 'self'` 入站消息自动回填）；
@@ -36,7 +36,7 @@
 | 字段 | 类型 | 默认值 | 说明与网关降级行为 |
 | --- | --- | --- | --- |
 | `markdown` | `boolean` | `true` | 为 `false` 时出站自动剥离 Markdown 标记改发纯文本 |
-| `files` | `boolean` | 按是否实现 `sendFile` 推断 | 声明 `true` 但未实现 `sendFile()` 将被 `validateChannelAdapter` 拒绝加载；`false` 时跳过 `.md` 长文附件 |
+| `files` | `boolean` | 按是否实现 `sendFile` 推断 | 声明 `true` 但未实现 `sendFile()` 将被 `validateChannelAdapter` 拒绝加载；`false` 时跳过 `.md`/`.html` 长文附件 |
 | `images` | `boolean` | 同 `files` | 为 `false` 时不回传 Bot 截图与图片 |
 | `replyTo` | `boolean` | `true` | 为 `false` 时出站忽略 `opts.replyTo` 引用参数 |
 | `actions` | `boolean` | `false` | 真实 IM 建议保持 `false`；`co-bot` 统一使用结构化 Markdown 伪卡片 |
@@ -157,10 +157,10 @@ interface InboundAttachment {
 
 | 方法 | 签名 | 行为要求 |
 | --- | --- | --- |
-| `sendFile` | `(chatId, { path, name, mime }, opts) => Promise<string \| undefined>` | 从本地 `path` 读取经网关脱敏后的临时/原文文件并上传发送（可读取 `opts.chatType`）；返回平台消息 `id` |
+| `sendFile` | `(chatId, { path, name, mime }, opts) => Promise<string \| undefined>` | 从本地 `path` 读取经网关先脱敏后落盘的临时/长报告文件（含 `.md` / `.html`）并上传发送（可读取 `opts.chatType`）；返回平台消息 `id` |
 | `download` | `(att: InboundAttachment, savePath: string, ctx?: { chatId?, chatType? }) => Promise<void>` | 将 `att`（含 `att.msgId` / `att.chatId` / `att.extra`）下载写入 `savePath` |
 | `getMessage` | `(chatId: string, msgId: string, opts?: { chatType? }) => Promise<Partial<InboundEvent> \| null>` | 按 `msgId` 拉取单条消息（用于引用/点击超长历史时缓存未命中回溯） |
-| `getHistory` | `(chatId: string, { chatType?, limit?, beforeMsgId?, beforeTs? }) => Promise<Array<Partial<InboundEvent>>>` | 返回 **严格按时间升序（旧 -> 新）** 的历史消息数组；若指定 `beforeMsgId`，**不得**重复包含该锚点消息本身；须过滤已撤回消息 |
+| `getHistory` | `(chatId: string, { chatType?, limit?, beforeMsgId?, beforeTs? }) => Promise<Array<Partial<InboundEvent>>>` | 返回 **严格按时间升序（旧 -> 新）** 的历史消息数组；若指定 `beforeMsgId`，**不得**重复包含该锚点消息本身，锚点已不存在或未命中时应返回 `[]` 而非回退最新一页；须过滤已撤回消息 |
 | `notify` | `({ title, body, chatId, urgent }) => Promise<void>` | 在自聊收到审批卡、追问回复结论或协作回传时触发端内强提醒 |
 | `status` | `() => { connected: boolean; selfChatId?: string; lastError?: string }` | 供 `/api/status` 与 `/debug` 诊断台展示通道健康状态 |
 
@@ -205,10 +205,11 @@ interface InboundAttachment {
    ```bash
    npm run channel:test -- --channel ./im-plugin.ts --strict --replay ./samples.json
    ```
-3. **6 项端到端场景实测清单**：
+3. **7 项端到端场景实测清单**：
    - [ ] **单条长文本/多条逐条转发**：群里转发 1 段 >5KB 日志和 2 条零散消息后 `@bot 总结`，能调取完整末尾内容且密钥片段被脱敏。
    - [ ] **合并转发（含嵌套附件）**：群里发送包含 ≥5 条消息及附件的聊天记录合并转发，能展开末尾结论并自动下载上传嵌套附件。
    - [ ] **自聊粘性窗口转发隔离**：自聊发 `# 备忘` 私人笔记后再连发两条转发消息，期间无抢答；`@bot` 总结不泄露 `# 备忘` 内容。
-   - [ ] **更早历史与撤回一致**：询问窗口外更早消息可通过 `getHistory` 翻页查到；撤回消息后立即从后续上下文与翻页接口消失。
-   - [ ] **`@同事` 追问闭环**：触发追问提案 -> 自聊回复 `确认发送` -> 群里真实触发目标同事移动端 `@提醒`（且不误触发 `@所有人`）-> 同事回复后仅私密回流总结至自聊。
+   - [ ] **更早历史与撤回一致**：询问窗口外更早消息可通过 `getHistory` 翻页查到（锚点失效时返回空数组不回退最新页）；撤回消息后立即从后续上下文与翻页接口消失。
+   - [ ] **`@同事` 追问闭环**：触发追问提案 -> 自聊回复 `确认发送` -> 群里真实触发目标同事移动端 `@提醒`（且不误触发 `@所有人`）-> 目标同事回复后以只读围栏隔离并仅私密回流总结至自聊。
+   - [ ] **超长结构化报告与表格拆分**：`longReplyFormat: "auto"` 下超长表格/结构化分析自动附带零脚本离线 `.html` 报告（内嵌完整 `.md` 原文）；中等长度表格跨段拆发时不截断表头。
    - [ ] **自聊 `notify` 与降级**：锁屏时自聊收到确认卡/追问结论能正常弹出手机提醒；纯文本模式下 Markdown 与超长分段正常。

@@ -25,9 +25,9 @@
 
 ## 二、自聊与多 Bot 交互
 
-- **唤醒与接力**：自聊中用 `@bot <问题>`（默认对齐后端主协调 Bot `co-bot`，回复统一带 `🤖 **[bot]**` 徽章以便与本人人工消息区分；如需隐藏主 Bot 徽章可设 `selfChat.hideChiefPrefix: true`）或 `@<Bot名>` / `@<群名>` 指定协作对象；引用任意历史回复即可跨线程续聊。状态（含自聊续聊焦点与时间、待确认发回预览、多段软拆草稿、待处理卡片与启动对账、待回追问、在途委托、已撤回消息墓碑、`context_pull` 句柄及运行期静音/项目绑定）持久化在 `data/bridge-state.json` 与 `data/pull-grants.json`，重启后自动恢复。
+- **唤醒与接力**：自聊中用 `@bot <问题>` / `@bot！<问题>`（默认对齐后端主协调 Bot `co-bot`，全角/半角感叹号均支持；精确边界匹配，避免 `@co` 误抢 `@co-bot`；回复统一带 `🤖 **[bot]**` 徽章以便与本人人工消息区分，如需隐藏可设 `selfChat.hideChiefPrefix: true`）或 `@<Bot名>` / `@<群名>` 指定协作对象；引用任意历史回复即可跨线程续聊。状态（含自聊续聊焦点与时间、待确认发回预览、多段软拆草稿、待处理卡片与启动对账、待回追问、在途委托、排队与插队去重记录、SSE 突发态与已投递媒体去重、已撤回消息墓碑、`context_pull` 句柄及运行期静音/项目绑定）持久化在 `data/bridge-state.json` 与 `data/pull-grants.json`，关停前即时落盘并在重启启动阶段完成 `sseReady` 屏障与状态对账恢复。
 - **协调收件箱与连续对话窗口（默认 120s）**：发送 `@bot status` 可一屏查看当前所有带统一短编号 `#1` / `#2` 的待处理审批卡、待确认发回、私密草稿、待回 `@同事` 追问与 C2C 委托，并直接用 `#1 确认` / `#1 1` / `#1 0` / `#1 取消` / `#1 改：<内容>` 在自聊单步消项；Bot 回复后在 `followUpWindowMs` 内可免 `@` 直接发文字，或连续发送图片/文件（`imageBatchMs` 默认 1.5s 防抖合批）；以 `#`、`备忘`、`记一下`、`笔记`、`便签`、`todo`、`待办`、`清单` 开头的消息视为个人笔记自动忽略；连续对话期间在自聊转发单条或合并聊天记录不会提前打断抢答，等发送 `@bot ...` 时一次性直接作为前文打包注入，并在本轮消费完毕后自动清空（私人笔记严格隔离，Prompt 与按需拉取接口均不可读）；发 `@bot bye` / `退下` 随时退出。
-- **气泡控制与多媒体**：中间思考口语短窗合并上屏（单轮最多 2 条）；正文在 `resultChars`～`softSplitChars`（1500～2800 字）间智能拆为 2 段，超长自动截断并附脱敏 `.md` 原文；支持入站音频转写（`transcript` / `transcribeAudio`）、`linkCard` 及 Bot 生成图片/文件的自动回传。
+- **气泡控制、智能长报告与多媒体**：中间思考口语短窗合并上屏（单轮最多 2 条）；正文在 `resultChars`～`softSplitChars`（1500～2800 字）间按标题与表格边界智能拆为 2 段（跨段表格自动补全表头，避免孤立截断或残缺表行）；超长截断时在拆段/截断/抽标题前**先行脱敏**，并按 `selfChat.longReplyFormat`（默认 `"auto"`）将结构化长报告/含表格内容自动生成零脚本、离线可读、支持亮暗切换与目录跳转的 `.html` 附件（内嵌折叠 Markdown 原文），其余长文附脱敏 `.md` 原文；支持入站音频转写（`transcript` / `transcribeAudio`）、`linkCard` 及 Bot 生成图片/文件的自动回传。
 - **原生斜杠命令透传**：支持 `@bot /goal <目标>`（进入 Goal 自动多步推进模式，群组 `@<群名> /goal` 同样适用）、`@bot /learn [步骤]`（沉淀为可复用技能）、`@bot /burst <并行任务>`（生成预览伪卡片，回复 `1`/`0` 或 `ok`/`no` 启动并发执行或取消）、`@bot /setup [职责]`（回复 `1`/`0` 或 `ok`/`no` 确认团队/人设提案）及自定义 `/<skill>`；斜杠命令发送时自动置顶并把项目/上下文块附于其后，确保与 OpenMausBot 原生契约完全兼容（仅限本人使用）。
 - **卡片交互与免打扰**：
 
@@ -45,20 +45,20 @@
 
 无需注册独立 Bot 账号，直接用本人账号在外部群或他人私聊触发（`chats.mode: "owner_everywhere"`，若只需自聊可设为 `"self_only"`）：
 
-- **安全触发与防误触**：默认仅**本人**消息可唤醒 Bot，群成员消息仅进内存环形上下文（默认容量 120 条）；支持句首与句中自然召唤，自动跳过代码块、行内反引号、中英文引号及 Markdown 引用块（`> ...`）与 `@\u200Bbot`；仅发 `@bot` / `@bot!` 引用同事消息或附件时直接分析引用内容；引用 Bot 回复并 `@同事` 转交不重触 Bot。
+- **安全触发与防误触**：默认仅**本人**消息可唤醒 Bot，群成员消息仅进内存环形上下文（默认容量 120 条）；支持句首与句中自然召唤，自动跳过代码块、行内反引号、中英文引号（含成对英文撇号）、Markdown 引用块（`> ...`）、`@pkg/name` 作用域包名及 `@\u200Bbot`；精确边界匹配 `@<Bot名>`（避免 `@co` 误劫持 `@co-bot`）；仅发 `@bot` / `@bot!` 引用同事消息或附件时直接分析引用内容；引用 Bot 回复并 `@同事` 转交不重触 Bot。
 - **按需探索上下文（默认 L3 拉取模式）与引用兜底**：默认 `chats.injectRecentContext: false`，仅注入引用消息（内存/历史未命中时自动使用协议内联 `quote` 快照兜底）、近期明确提及文件/截图时的附件（`hasArtifactReference`）及多群检索指针 `context_pull`；若后端 OpenMausBot 为远端非回环地址自动降级为注入最近 6 条，避免无拉取入口失明。可通过 `/api/context/history` 分片读取超长日志或合并转发（`&msgId=`）、向前翻页（`&before=`）、过滤人类讨论（`&excludeBots=1`）、只看文件（`&onlyFiles=1`）或按关键词搜索（`&q=`）；自聊下主协调 Bot 在存在外部活跃会话时常驻轻量跨群坐标 `external_chats` 与 `/api/context/chats` 入口（强制本机回环校验、15 次/分限流、已撤回消息过滤与自聊 `# 备忘` 隔离）。
-- **上下文增强与隔离**：自动携带引用或同批次连续附件（默认 2 分钟内最多 4 个，含合并转发内嵌附件），支持通过通道可选 `getMessage` / `getHistory` 穿透更早历史，并在收到 `recall` 撤回事件时立即从路由、附件、拉取缓存与衍生草稿中擦除；每个 `(chatId, botId)` 绑定独立 Thread（创建失败直接报错中止，禁止回退混入自聊主线），外群上下文默认在 75%（`chats.autoCompactThreshold`）静默后台压缩，自聊或关闭自动压缩的会话达 80% 时提醒手动压缩；所有敏感指令与审批卡片在外部群执行时一律重定向回**自聊**并保留来源标注；开启 `chats.passiveMentionAlert: true` 后，非白名单同事在外部群 `@本人` 会在群内保持静默，同时按免打扰策略向自聊推送待办提醒。
+- **上下文增强与隔离**：自动携带引用或同批次连续附件（默认 2 分钟内最多 4 个，含合并转发内嵌附件），支持通过通道可选 `getMessage` / `getHistory` 穿透更早历史，并在收到 `recall` 撤回事件时立即从路由、附件、拉取缓存与衍生草稿中擦除；每个 `(chatId, botId)` 绑定独立 Thread（创建失败直接报错中止，禁止回退混入自聊主线），外群上下文默认在 75%（`chats.autoCompactThreshold`）静默后台压缩，自聊或关闭自动压缩的会话达 80% 时提醒手动压缩；当 `selfChatId` 尚未配置或自聊学习完成时，所有需重定向至自聊的审批卡片与敏感指令严格 fail-closed 拦截，防止私密上下文误泄至外群；开启 `chats.passiveMentionAlert: true` 后，非白名单同事在外部群 `@本人` 会在群内保持静默，同时按免打扰策略向自聊推送待办提醒。
 - **原地直发 vs 私密起草与多草稿队列（`@bot!` + `sendback` + `@同事` 追问闭环）**：
   - **原地直发**（`externalReplyMode: "inline"`）：静音中间思考，出站前自动对 `@所有人` / `@同事` 插入零宽空格防误艾特（保留邮箱与代码块）；
   - **私密起草回发**（`@bot! <问题>` / `@bot -p <问题>` 或设为 `"draft_first"`）：仅在自聊生成带 `#编号` 与 `draft_xxx` 标识的草稿（润色后保留 `@同事` 追问元数据且不抢占自聊焦点）；支持直接回 `#1 确认` / `#1 取消` / `#1 改：<新文本>`，或引用草稿回 `确认发送` / `ok` / `改：<新文本>` / `忽略` / `no`，亦支持 `@bot sendback [#1|草稿ID]`（多待办碰撞时自动输出 `#编号` 消歧指引，发送失败保留草稿可重试）；
-  - **`@同事` 追问确认与一次性回流**：Bot 在群聊中发现仍缺某位成员确认信息时，可输出 `[cobot:ask chat=<会话> to=<同事>] <追问>` 提案标记；网关会从公开回复剥离该标记，按群内自动学习到的真实成员 ID 绑定结构化 `mentions` 并推送至**自聊确认**；你回复 `确认发送` 或 `#1 确认` 后再以真 `@` 发出（`@所有人` 仍被拦截），目标同事回复（含附带图片/文件）时触发一次性回流并接续原分析 Thread，最终结论仅私密发回**自聊**（默认 15 分钟未收到回复在非免打扰时段提醒，支持 `#1 取消` 停止等待）。
+  - **`@同事` 追问确认与一次性回流**：Bot 在群聊中发现仍缺某位成员确认信息时，可输出 `[cobot:ask chat=<会话> to=<同事>] <追问>` 提案标记；网关会从公开回复剥离该标记，按群内自动学习到的真实成员 ID 绑定结构化 `mentions` 并推送至**自聊确认**；你回复 `确认发送` 或 `#1 确认` 后再以真 `@` 发出（`@所有人` 仍被拦截），目标同事回复（含附带图片/文件）时强校验来源发送方身份（防非目标成员冒充抢答），并封装 `<external-followup-reply untrusted="true">` 提示词隔离围栏与 `STRICT_READONLY` 只读权限触发一次性回流接续原分析 Thread，最终结论仅私密发回**自聊**（默认 15 分钟未收到回复在非免打扰时段提醒，支持 `#1 取消` 停止等待）。
 
 ---
 
-## 四、安全防线、项目绑定与团队协作（`v0.5` ~ `v0.7`）
+## 四、安全防线、项目绑定与团队协作（`v0.5` ~ `v0.7.1+`）
 
-- **出站凭证脱敏与防注入（`v0.5`）**：正文、内存上下文、`/debug` 审计事件流及文本/`.md` 附件强制扫描私钥、数据库连接串、JWT、Bearer Token、API Key 及大小写不敏感敏感键值对（含 `AWS_SECRET_ACCESS_KEY` / `api_key=` / `*_SECRET` 等），命中片段替换为 `[已脱敏:<类型>]`；外部公开回复默认以 `🤖 **[bot]**` 徽章开头（可通过 `chats.externalBotPrefix` 改为自定义字符串前缀或置空），`<im-context>` 内嵌防提示词注入围栏；内部路径与面板泄露拦截同时覆盖外部直发、发回草稿与 C2C 协作回复。
-- **项目工作区绑定（`@bot bind`）**：配置 `projects` 白名单后，按“提问显式提及 → 会话绑定 → 无绑定纯对话”解析工作区范围（支持在群内直接 `@bot bind <当前会话> <项目|unbind>`），并对协作者同步拦截未授权项目名与越界绝对路径，避免翻查无关仓库。
+- **出站凭证脱敏与防注入（`v0.5`）**：正文、内存上下文、`/debug` 审计事件流及文本/`.md`/`.html` 附件在拆段、截断与导出前强制扫描私钥、数据库连接串、JWT、Bearer Token、API Key 及大小写不敏感敏感键值对（含 `AWS_SECRET_ACCESS_KEY` / `api_key=` / `*_SECRET` 等），命中片段替换为 `[已脱敏:<类型>]`；外部公开回复默认以 `🤖 **[bot]**` 徽章开头（可通过 `chats.externalBotPrefix` 改为自定义字符串前缀或置空），`<im-context>` 与外部追问回流内嵌防提示词注入围栏；内部路径与面板泄露拦截同时覆盖外部直发、发回草稿与 C2C 协作回复。
+- **项目工作区绑定（`@bot bind`）**：配置 `projects` 白名单后，按“提问显式提及 → 会话绑定 → 无绑定纯对话”解析工作区范围（支持带空格项目名、在自聊显式执行 `@bot bind self <项目|unbind>`，以及在外部群仅限操作本会话或以 `@bot bind <当前会话> <项目|unbind>` 绑定，防止跨群越权解绑），并对协作者同步拦截未授权项目名与越界绝对路径，避免翻查无关仓库。
 - **共享 Git 目录指针（`v0.6`）**：配置 `sharedContextDir` 后按 TTL 防抖后台执行 `git pull --ff-only`（离线或冲突自动降级保留本地缓存），仅在提示头注入 2 行共享目录指针供 `opencode` 按需查阅。
 - **两级外部白名单策略（`chats.collaborators`）**：白名单同事触发时代码中强制挂载严格只读护栏，预拦截主人的管理/控制指令，支持默认 `confirm_in_self`（草稿发回你自聊确认再发出）与 `auto_readonly`（限定授权项目内自动回复），并可通过 `chats.collaboratorBot` 指定专用受限只读 Bot。
 - **2 态 C2C 异步委托（`v0.7`，`@bot delegate`）**：用人类可读文本加末尾单行 `[cobot:req id=... proj=...]` / `[cobot:res re=...]` 仅在私聊 (`direct`) 与已知同事 `co-bot` 互通；严格校验回执来源与委托编号匹配、按委托 ID 去重防回环、正文同步校验授权项目边界，支持通过收件箱 `#编号 取消` 终止本地追踪，对端离线时自然保持为一条普通留言等待本人处理。
@@ -79,7 +79,7 @@
 |  | `@bot mute\|unmute [群]` | 即时静音或取消静音当前群或指定外部群（`self` 不可静音；别名 `解除静音` / `取消静音` / `恢复通知`） |
 |  | `@bot quiet [on\|off\|flush\|status]` | 查看/开关免打扰时段，或立即汇总积攒的主动通知（别名 `免打扰`） |
 |  | `@bot summary <群名> [条数] [重点]` | 在自聊悄悄生成外部群近况纪要（支持 `1～200` 条，别名 `汇总` / `纪要`） |
-| **项目与委托** | `@bot bind [项目\|路径\|unbind]` | 查看/绑定/解绑会话目录；支持 `bind <会话> <项目\|路径\|unbind>` |
+| **项目与委托** | `@bot bind [self\|项目\|路径\|unbind]` | 查看/绑定/解绑会话目录；自聊支持 `bind self ...`，外群仅限操作当前会话 |
 |  | `@bot delegate <会话> [proj:<项目>] <问题>` | 向已知同事 `co-bot` 发起私聊异步委托（别名 `委托`） |
 | **会话与队列** | `@bot status [群]` | 查看协调收件箱（含 `#编号`）、团队成员（含 `dead` 异常）与上下文占用 |
 |  | `@bot new [话题]` / `task [序号]` / `compact [群]` | 新建会话 / 列出并切换最近 5 个会话（`0` 取消）/ 压缩当前或指定外群上下文 |
@@ -144,7 +144,7 @@
 
 - **`/sim`（`http://127.0.0.1:8787/sim`）**：模拟自聊、`研发架构群` 与外部私聊；支持粘贴/上传图片、放大灯箱预览、通用 Markdown 文本与草稿/解除静音快捷操作胶囊、单条「转发到自聊」与右上角「多选 → 逐条→自聊 / 合并→自聊 / 合并→当前群」、超长转发原文与合并转发记录卡折叠展开、非本人身份一键 `@我`（自动推导 `mentionsMe`）、`notify()` SSE 右上角气泡提醒（`capabilities.notify = true`）、气泡一键撤回及历史持久化（`data/sim-history.json`）。
 - **`/debug`（`http://127.0.0.1:8787/debug`）**：本机诊断台（含应急静音/放行开关），展示协调收件箱 `#N` 待办明细与活跃/排队任务、免打扰时段/被动`@提醒`/协作者 Bot 配置、`idPatterns`/`strictContract`/契约告警数、`dead` 异常预警、插件能力声明与 `plugins/` 扩展状态、会话策略与一键**静音/允许**（内置防误静音 `self` 保护）、项目绑定/共享目录/C2C 委托统计、**一键导出脱敏诊断包**（`/api/debug/bundle`），以及按 `chatId` / `source` / `type` / `limit`（默认最近 250 条，含 `contract_warning`、`context_pull`、`followup_reply`、`passive_mention_triage`、`queued_expired`、`security_redacted`、`internal_leak_intercepted`、`policy_denied`、`delegation_req`、`delegation_res`、`recall`、`sendback`、`turn_timeout`、`turn_failed` 等）筛选的实时事件流。
-- **即插即用扩展（`plugins/`）**：把自定义通道插件、命令、出站脱敏器、钩子或音频转写扩展放到 `./plugins/` 目录即可自动扫描加载（`pluginsStrict: false` 时单插件异常自动隔离不影响主链路）；`plugins/` 下内置内网自定义脱敏模板 [plugins/_custom-redactor.example.ts](../plugins/_custom-redactor.example.ts) 与语音转写模板 [plugins/_audio-transcriber.example.ts](../plugins/_audio-transcriber.example.ts)（`*.example.*` 与 `_` 开头文件默认忽略）；非通道扩展插件支持通过 `/api/debug/action` 执行 `reload_plugin` 热重载。
+- **即插即用扩展（`plugins/`）**：把自定义通道插件、命令、出站脱敏器、钩子或音频转写扩展放到 `./plugins/` 目录即可自动扫描加载（`pluginsStrict: false` 时单插件异常自动隔离不影响主链路）；`plugins/` 下内置 IM 通道模板 [plugins/_im-plugin.example.ts](../plugins/_im-plugin.example.ts)、扩展示例 [plugins/_extension.example.ts](../plugins/_extension.example.ts)、内网脱敏模板 [plugins/_custom-redactor.example.ts](../plugins/_custom-redactor.example.ts) 与语音转写模板 [plugins/_audio-transcriber.example.ts](../plugins/_audio-transcriber.example.ts)（`*.example.*` 与 `_` 开头文件默认忽略）；非通道扩展插件支持通过 `/api/debug/action` 执行 `reload_plugin` 热重载。
 
 ---
 

@@ -19,7 +19,7 @@
     "src/**/*.ts",
     "scripts/**/*.ts",
     "test/**/*.ts",
-    "im-plugin.example.ts"
+    "plugins/_*.ts"
   ],
   "exclude": [
     "node_modules",

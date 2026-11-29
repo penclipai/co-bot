@@ -1,5 +1,5 @@
 /**
- * 示例扩展插件（以 `_` 开头的文件默认不会自动加载；复制重命名为 `plugins/my-ext.ts` 即可生效）。
+ * 示例扩展插件（以 `_` 开头且带 `.example.` 后缀，默认不会自动加载；复制重命名为 `plugins/my-ext.ts` 即可生效）。
  */
 import type {
   CommandRegistryService,
