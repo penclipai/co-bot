@@ -107,6 +107,7 @@ export const openmausbotPlugin: KernelPlugin<OpenMausBotPluginOptions> = {
       commandRegistry,
       ...(hooksSvc ? { transcribeAudio: hooksSvc.transcribeAudio } : {}),
       chats: cfg.chats,
+      images: cfg.images,
       projects: cfg.projects,
       sharedContextDir: cfg.sharedContextDir,
       sharedContextPullIntervalMs: cfg.sharedContextPullIntervalMs,

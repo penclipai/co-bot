@@ -382,37 +382,55 @@ test('Coordinator UX 3: owner self cross-chat L3 pull, 403 external isolation, L
     });
     await until(() => sent.slice(sentBeforeOwnerAsk).some((s) => s.chatId === 'chat_self'));
     const ownerPrompt = String(omb.sentToOmb.at(-1)?.text || '');
-    const pullM = ownerPrompt.match(/context_pull:\s+(http:\/\/127\.0\.0\.1:\d+\/api\/context\/history\?grant=(g_[a-f0-9]+))/);
-    assert.ok(pullM, `自聊主 Bot 应拿到 context_pull 入口: ${ownerPrompt}`);
-    assert.match(ownerPrompt, /external_chats=\d+/);
-    assert.match(ownerPrompt, /chats_url=http:\/\/127\.0\.0\.1:\d+\/api\/context\/chats\?grant=/);
+    const pullM = ownerPrompt.match(/历史:\s*(http:\/\/127\.0\.0\.1:\d+\/api\/context\/history\?grant=(g_[a-f0-9]+))/);
+    assert.ok(pullM, `自聊主 Bot 应拿到历史入口: ${ownerPrompt}`);
+    assert.match(ownerPrompt, /外群:\s*[^|\]]+/);
+    assert.doesNotMatch(ownerPrompt, /grp_dev:|grp_ops:|chats_url=/);
     const ownerGrant = pullM[2];
 
-    // Query /api/context/chats + /api/context/history?chatId=... + /api/context/attachment?chatId=...
+    // Query /api/context/chats + /api/context/history?chat=<群名> + /api/context/attachment?chat=<群名>&file=...
     const chatsRes = await fetch(`${baseUrl}/api/context/chats?grant=${ownerGrant}`).then((r) => r.json()) as {
       ok: boolean;
-      chats: Array<{ chatId: string; count: number; fileCount?: number }>;
+      chats: Array<{ name: string; count: number; fileCount?: number }>;
     };
     assert.equal(chatsRes.ok, true);
-    assert.ok(chatsRes.chats.some((c) => c.chatId === 'grp_dev' && c.fileCount === 1));
-    assert.ok(chatsRes.chats.some((c) => c.chatId === 'grp_ops'));
-    assert.equal(chatsRes.chats.some((c) => c.chatId === 'chat_self'), false, 'chats 列表不应包含 self 会话');
+    assert.ok(chatsRes.chats.some((c) => c.name === '研发群' && c.fileCount === 1));
+    assert.ok(chatsRes.chats.some((c) => c.name === '运维群'));
+    assert.equal(chatsRes.chats.some((c) => c.name === 'self' || c.name === 'chat_self'), false, 'chats 列表不应包含 self 会话');
 
-    const crossOps = await fetch(`${baseUrl}/api/context/history?grant=${ownerGrant}&chatId=grp_ops`).then((r) => r.json()) as {
+    const crossOpsByName = await fetch(`${baseUrl}/api/context/history?grant=${ownerGrant}&chat=${encodeURIComponent('运维群')}`).then((r) => r.json()) as {
       ok: boolean;
-      chatId: string;
       messages: Array<{ preview: string }>;
     };
-    assert.equal(crossOps.ok, true);
-    assert.equal(crossOps.chatId, 'grp_ops');
-    assert.ok(crossOps.messages.some((m) => m.preview.includes('OPS_CANARY_4488')));
+    assert.equal(crossOpsByName.ok, true);
+    assert.ok(crossOpsByName.messages.some((m) => m.preview.includes('OPS_CANARY_4488')));
+    // Backward compatibility: raw chatId= still works
+    const crossOpsCompat = await fetch(`${baseUrl}/api/context/history?grant=${ownerGrant}&chatId=grp_ops`).then((r) => r.json()) as {
+      ok: boolean;
+      messages: Array<{ preview: string }>;
+    };
+    assert.equal(crossOpsCompat.ok, true);
+    assert.ok(crossOpsCompat.messages.some((m) => m.preview.includes('OPS_CANARY_4488')));
 
-    const crossAtt = await fetch(`${baseUrl}/api/context/attachment?grant=${ownerGrant}&chatId=grp_dev&msgId=m_dev_1&attId=f_rel`).then((r) => r.json()) as {
+    // Auto-resolve attachment by chat=群名 & file=文件名 (without msgId/attId!)
+    const crossAtt = await fetch(`${baseUrl}/api/context/attachment?grant=${ownerGrant}&chat=${encodeURIComponent('研发群')}&file=release-plan.md`).then((r) => r.json()) as {
       ok: boolean;
       text: string;
     };
     assert.equal(crossAtt.ok, true);
     assert.match(crossAtt.text, /CROSS_DEV_9012/);
+
+    // Same thread follow-up with unchanged external chats produces 0-prefix!
+    const beforeSelf2 = omb.sentToOmb.length;
+    await emitIn({
+      id: 'self_cross_2', ts: Date.now() + 2,
+      chat: { id: 'chat_self', type: 'self' },
+      sender: { id: 'me', name: '我', isSelf: true },
+      text: '@bot 刚才忘了问，顺便给个建议',
+    });
+    await until(() => omb.sentToOmb.length > beforeSelf2);
+    const secondSelfPrompt = String(omb.sentToOmb.at(-1)?.text || '');
+    assert.doesNotMatch(secondSelfPrompt, /历史:/, '同线程外群与历史未变化时续聊不应重复注入 URL');
 
     // Self memo # 备忘 remains blocked even via owner_all grant!
     const crossSelf = await fetch(`${baseUrl}/api/context/history?grant=${ownerGrant}&chatId=chat_self`).then((r) => r.json()) as {
@@ -467,7 +485,7 @@ test('Coordinator UX 3: owner self cross-chat L3 pull, 403 external isolation, L
     });
     await until(() => omb.sentToOmb.length > beforeSum);
     const sumPrompt = String(omb.sentToOmb.at(-1)?.text || '');
-    assert.match(sumPrompt, /context_pull:\s+http:\/\/127\.0\.0\.1:/, '开启本地 HTTP 服务时 @bot summary 应走 L3 按需拉取');
+    assert.match(sumPrompt, /历史:\s*http:\/\/127\.0\.0\.1:/, '开启本地 HTTP 服务时 @bot summary 应走 L3 按需拉取');
     assert.doesNotMatch(sumPrompt, /OPS_CANARY_4488/, 'L3 @bot summary 不应在首轮预注入原始群消息正文');
 
     // 4. Muted chat emits 1 throttled self hint with Unmute button and 0 external output

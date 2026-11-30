@@ -152,7 +152,7 @@ export async function compactExternalChat(
     await bridge.client.compact(entry.botId, entry.threadId);
     invalidateBotListCache(bridge);
     bridge.contextWarnedThreads.delete(entry.threadId);
-    bridge.threadInjectedScope.delete(entry.threadId);
+    bridge.clearThreadPromptState(entry.threadId);
     const shownName = typeof bridge.displayBotName === 'function'
       ? bridge.displayBotName(entry.botId, entry.botName)
       : (entry.botName || bridge.botName || 'co-bot');
@@ -195,7 +195,7 @@ export async function buildExternalSummaryPrompt(
       privateReply: true,
       historyPullHint: pullHint,
     });
-    const text = `请通过 \`context_pull\` 按需拉取「${targetChat.name || targetChat.id}」最近最多 ${maxMsgs} 条对话（先用 \`&limit=${Math.min(20, maxMsgs)}&excludeBots=1\` 聚焦人类讨论，必要时用 \`&before=\` 向前翻页或 \`&onlyFiles=1\`/\`&msgId=\` 查转发与文件），用中文输出一份精炼清晰的只读纪要（仅总结给本人看），请静默完成拉取后直接输出纪要正文，不要输出“我先拉取/拉完了/共拉到 N 条”等工具调用过程说明：\n1. 核心议题与背景\n2. 已达成结论 / 关键数据\n3. 待办事项、风险阻塞与负责人${extra}`;
+    const text = `请通过上方「历史」接口按需拉取「${targetChat.name || targetChat.id}」最近最多 ${maxMsgs} 条对话（可用 \`&limit=${Math.min(20, maxMsgs)}&excludeBots=1\` 聚焦人类讨论，必要时用 \`&before=\` 翻页或 \`&onlyFiles=1\`/\`&ref=\` 查转发与文件），用中文输出精炼只读纪要（仅给本人看），请静默拉取后直接输出正文：\n1. 核心议题与背景\n2. 已达成结论 / 关键数据\n3. 待办事项、风险阻塞与负责人${extra}`;
     return { count: recentMsgs.length, header, text };
   }
   const header = formatImContextBlock({
@@ -209,7 +209,7 @@ export async function buildExternalSummaryPrompt(
     privateReply: true,
     maxRecentChars: Math.max(350, Number(bridge.chats.maxRecentMessageChars) || 280),
   });
-  const text = `请基于上述 <im-context> 中的「${targetChat.name || targetChat.id}」最近 ${recentMsgs.length} 条对话，用中文输出一份精炼清晰的只读纪要（仅总结给本人看），请直接输出纪要正文，不要输出多余开场白或过程说明：\n1. 核心议题与背景\n2. 已达成结论 / 关键数据\n3. 待办事项、风险阻塞与负责人${extra}`;
+  const text = `请基于上述「${targetChat.name || targetChat.id}」最近 ${recentMsgs.length} 条对话，用中文输出精炼只读纪要（仅给本人看），直接输出正文：\n1. 核心议题与背景\n2. 已达成结论 / 关键数据\n3. 待办事项、风险阻塞与负责人${extra}`;
   return { count: recentMsgs.length, header, text };
 }
 

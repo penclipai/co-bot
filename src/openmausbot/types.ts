@@ -18,6 +18,7 @@ import type {
   ChatType,
   ChatsConfig,
   CollaboratorPolicy,
+  ImagesConfig,
   InboundAttachment,
   InboundEvent,
   LongReplyFormat,
@@ -589,6 +590,15 @@ export interface BridgeTransport {
   notify?: (payload: ChannelNotifyPayload) => Promise<void> | void;
 }
 
+export interface ThreadPromptState {
+  scopeSig: string;
+  introSent: boolean;
+  pullUrl: string;
+  availCount: number;
+  availFiles: number;
+  externalSig: string;
+}
+
 export interface ImContextService {
   store?: ChatContextStore;
   recordInbound: (ev: Partial<InboundEvent>) => unknown;
@@ -597,6 +607,22 @@ export interface ImContextService {
   getHistory: (chatId: string, opts?: { limit?: number; before?: string | null; excludeMsgId?: string | null }) => Promise<ChatContextMessage[]>;
   listChats?: () => Array<{ id: string; type: ChatType; name: string; count: number; updatedAt: number }>;
   stats?: () => { chatCount: number; totalMessages: number };
+  getPullHintState?: (
+    chatId: string,
+    info: {
+      oldestMsgId?: string | null;
+      hasTruncated?: boolean;
+      hasOlder?: boolean;
+      availableCount?: number;
+      availableFiles?: number;
+      pullOnly?: boolean;
+      botId?: string;
+      readonly?: boolean;
+      allowCrossChat?: boolean;
+      triggerText?: string;
+      prevState?: Partial<Omit<ThreadPromptState, 'scopeSig' | 'introSent'>> | null;
+    },
+  ) => import('../core/context-pull.ts').PullHintState;
   getContextPullHint?: (
     chatId: string,
     info: {
@@ -612,6 +638,7 @@ export interface ImContextService {
       triggerText?: string;
     },
   ) => string;
+  getAttachmentPullUrl?: (chatId: string, botId?: string | null, scope?: 'single' | 'owner_all') => string;
   buildPromptContext: (opts: {
     ev: InboundEvent;
     privateReply?: boolean;
@@ -622,6 +649,17 @@ export interface ImContextService {
     skipSelfQuote?: boolean;
     recentAttachmentWindowMs?: number;
     maxAutoAttachments?: number;
+    includeIntro?: boolean;
+    prevPullState?: Partial<Omit<ThreadPromptState, 'scopeSig' | 'introSent'>> | null;
+    resolvePullHintState?: (info: {
+      oldestMsgId: string | null;
+      hasTruncated: boolean;
+      hasOlder: boolean;
+      availableCount: number;
+      availableFiles: number;
+      pullOnly: boolean;
+      prevState?: Partial<Omit<ThreadPromptState, 'scopeSig' | 'introSent'>> | null;
+    }) => import('../core/context-pull.ts').PullHintState | null;
     resolvePullHint?: (info: {
       oldestMsgId: string | null;
       hasTruncated: boolean;
@@ -639,6 +677,7 @@ export interface ImContextService {
     consumedSelfMsgIds?: string[];
     hasTruncated?: boolean;
     oldestMsgId?: string | null;
+    pullState?: import('../core/context-pull.ts').PullHintState | null;
   }>;
   hasLoopbackPull?: () => boolean;
 }
@@ -694,6 +733,7 @@ export interface BridgeOptions {
   outPrefix?: string;
   imContext?: ImContextService | null;
   chats?: Partial<ChatsConfig>;
+  images?: Partial<ImagesConfig>;
   projects?: ProjectConfig[] | Record<string, unknown>;
   sharedContextDir?: string;
   sharedContextPullIntervalMs?: number;

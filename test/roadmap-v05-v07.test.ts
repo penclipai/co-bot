@@ -214,7 +214,7 @@ test('Step 1 (v0.5): security redaction on text & attachments, external 🤖 pre
       const ctxBuilt = await imCtx.buildPromptContext({
         ev: { id: 'g_me_1', ts: Date.now(), chat: { id: 'grp_1', type: 'group', name: '测试群' }, sender: { id: 'me', name: '我', isSelf: true }, text: '@bot check' },
       });
-      assert.match(ctxBuilt.header, /security_fence:.*UNTRUSTED external data/);
+      assert.match(ctxBuilt.header, /\[群聊: 测试群 \| 外来消息防注入\]/);
 
       const st = await fetch(`${base}/api/status`).then((r) => r.json()) as { bridge: { securityRedactions: number } };
       assert.ok(st.bridge.securityRedactions >= 2);
@@ -293,12 +293,12 @@ test('Step 1 (v0.5): @bot bind project whitelist, persistence, workspace-scope &
 
     await transport.emit({ id: 'ask_bound', ts: Date.now() + 2, chat: { id: 'grp_a', type: 'group', name: 'A群' }, sender: { id: 'me', isSelf: true }, text: '@bot 看下超时原因' });
     await until(() => sentPrompts.length === 1);
-    assert.match(String(sentPrompts[0].text), /bound_project: order-service/);
-    assert.match(String(sentPrompts[0].text), /scope_source: bound/);
+    assert.match(String(sentPrompts[0].text), /\[工作区: order-service \(/);
+    assert.doesNotMatch(String(sentPrompts[0].text), /scope_source:|<workspace-scope>/);
 
     await transport.emit({ id: 'ask_exp', ts: Date.now() + 3, chat: { id: 'grp_a', type: 'group', name: 'A群' }, sender: { id: 'me', isSelf: true }, text: '@bot 对比 pay 的回调日志' });
     await until(() => sentPrompts.length === 2);
-    assert.match(String(sentPrompts[1].text), /bound_project: pay-service[\s\S]*scope_source: explicit/);
+    assert.match(String(sentPrompts[1].text), /\[工作区: pay-service \(/);
 
     await b1.stop();
     const b2 = new OpenMausBotBridge({ client, transport, dataDir: path.join(tmpDir, 'data'), projects: loaded.projects, turnStallMs: 0, stateSaveDebounceMs: 0 });
@@ -308,7 +308,7 @@ test('Step 1 (v0.5): @bot bind project whitelist, persistence, workspace-scope &
     assert.equal(b2.listProjectBindings().length, 0);
     await transport.emit({ id: 'ask_unbound', ts: Date.now() + 5, chat: { id: 'grp_a', type: 'group', name: 'A群' }, sender: { id: 'me', isSelf: true }, text: '@bot 只聊聊方案' });
     await until(() => sentPrompts.length === 3);
-    assert.match(String(sentPrompts[2].text), /bound_project: none/);
+    assert.match(String(sentPrompts[2].text), /\[工作区: 无/);
     await b2.stop();
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -341,7 +341,7 @@ test('Step 2 (v0.6): SharedContextManager git pull --ff-only + 2-tier external c
     const pull1 = await scm.refreshNow();
     assert.equal(pull1.ok, true);
     assert.match(fs.readFileSync(path.join(sharedWork, 'conventions.md'), 'utf8'), /规范 v2/);
-    assert.match(scm.formatPromptPointer(), new RegExp(`<shared-context>[\\s\\S]*shared_docs_dir: ${sharedWork.replace(/\\/g, '\\\\')}`));
+    assert.match(scm.formatPromptPointer(), new RegExp(`\\[共享文档: ${sharedWork.replace(/\\/g, '\\\\')}`));
 
     const badScm = new SharedContextManager({
       dir: sharedWork,
@@ -351,7 +351,7 @@ test('Step 2 (v0.6): SharedContextManager git pull --ff-only + 2-tier external c
     const badRes = await badScm.refreshNow();
     assert.equal(badRes.ok, false);
     assert.equal(badScm.status().lastStatus, 'error');
-    assert.match(badScm.formatPromptPointer(), /<shared-context>/);
+    assert.match(badScm.formatPromptPointer(), /\[共享文档:/);
 
     const orderDir = path.join(tmpDir, 'order');
     const privateDir = path.join(tmpDir, 'private');
@@ -400,10 +400,10 @@ test('Step 2 (v0.6): SharedContextManager git pull --ff-only + 2-tier external c
 
     await transport.emit({ id: 'bob_1', ts: Date.now() + 2, chat: { id: 'grp_team', type: 'group', name: '研发群' }, sender: { id: 'u_bob', name: 'Bob', isSelf: false }, text: '@bot 查下 order 超时原因' });
     await until(() => sent.some((s) => s.chatId === 'grp_team'));
-    assert.match(String(sentPrompts[0].text), /<readonly-guard>[\s\S]*STRICT_READONLY/);
-    assert.match(String(sentPrompts[0].text), /bound_project: order/);
-    assert.doesNotMatch(String(sentPrompts[0].text), /bound_project: private-hr/);
-    assert.match(String(sentPrompts[0].text), /<shared-context>/);
+    assert.match(String(sentPrompts[0].text), /\[外部只读: Bob[^\]]*严禁改文件\/写命令/);
+    assert.match(String(sentPrompts[0].text), /\[工作区: order \(/);
+    assert.doesNotMatch(String(sentPrompts[0].text), /\[工作区: private-hr \(/);
+    assert.match(String(sentPrompts[0].text), /\[共享文档:/);
     const bobReply = sent.find((s) => s.chatId === 'grp_team')!;
     assert.ok(bobReply.text.startsWith('🤖 '));
     assert.doesNotMatch(bobReply.text, /sk-leakkey1234567890abcd/);
@@ -538,7 +538,7 @@ test('Step 3 (v0.7): two-instance C2C 2-state delegation E2E (auto_readonly, con
     assert.ok(reqWire1 && resWire1);
     assert.doesNotMatch(resWire1.text, /sk-bobsecret1234567890abc/, 'C2C 回传结果必须已出站脱敏');
     assert.equal(bobPrompts.length, 1);
-    assert.match(String(bobPrompts[0].text), /<readonly-guard>[\s\S]*bound_project: order/);
+    assert.match(String(bobPrompts[0].text), /\[外部只读: Alice[\s\S]*\[工作区: order \(/);
     assert.equal(alicePrompts.length, 0, 'Alice 收到 res 后严禁再自动回复触发回环');
 
     await bridgeB.onEvent({

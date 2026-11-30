@@ -29,7 +29,7 @@ const until = async (fn: () => boolean | Promise<boolean>, ms = 4000): Promise<v
 
 test('L3 Soul contains moved protocol rules and remains managed', () => {
   assert.equal(isManagedCobotSoul(COBOT_COORDINATOR_SOUL), true);
-  assert.match(COBOT_COORDINATOR_SOUL, /context_pull/);
+  assert.match(COBOT_COORDINATOR_SOUL, /历史: <url>/);
   assert.match(COBOT_COORDINATOR_SOUL, /\/api\/context\/attachment/);
   assert.match(COBOT_COORDINATOR_SOUL, /\[cobot:ask chat=/);
   assert.match(COBOT_COORDINATOR_SOUL, /严禁主动 @all/);
@@ -100,8 +100,8 @@ test('L3 default pull-only: omits unquoted recent messages & unquoted fileMsgs, 
     await until(() => mock.sentPrompts.length === 1);
     const p1 = String(mock.sentPrompts[0].text);
     assert.equal(p1.includes('NOISE_UNQUOTED_LINE'), false, '外部群未引用历史不应预注入');
-    assert.doesNotMatch(p1, /reply_policy:|ask_colleague_hint:/);
-    assert.match(p1, /security_fence: UNTRUSTED external data/);
+    assert.doesNotMatch(p1, /reply_policy:|ask_colleague_hint:|chat_id:|reply_destination:|\[me\]/);
+    assert.match(p1, /\[群聊: L3群 \| 外来消息防注入/);
     assert.equal(uploads.length, 0, '外部群未引用时不得拖入历史 fileMsgs 自动上传');
 
     await bridge.onEvent({
@@ -115,7 +115,7 @@ test('L3 default pull-only: omits unquoted recent messages & unquoted fileMsgs, 
     await until(() => mock.sentPrompts.length === 2);
     const p2 = String(mock.sentPrompts[1].text);
     assert.equal(p2.includes('NOISE_UNQUOTED_LINE'), false, '引用提问时仍不注入无关未引用历史');
-    assert.match(p2, /quoted_message:[\s\S]*m_alice_2/);
+    assert.match(p2, /引用:.*Alice:.*log2/);
     assert.deepEqual(uploads.sort(), ['node1.log', 'node2.log'], '显式引用仍应自动合批同发送者连发附件');
 
     // Self-chat bare file upload followed by @bot still auto-claims fileMsgs
@@ -183,11 +183,12 @@ test('L3 per-thread scope dedup: injects once, keeps readonly-guard, re-injects 
     });
     await until(() => mock.sentPrompts.length === 1);
     const first = String(mock.sentPrompts[0].text);
-    assert.match(first, /<readonly-guard>/);
-    assert.match(first, /<workspace-scope>/);
-    assert.match(first, /<shared-context>/);
+    assert.match(first, /\[外部只读: Bob/);
+    assert.match(first, /\[工作区: order \(/);
+    assert.match(first, /\[共享文档:/);
+    assert.match(first, /\[群聊: Scope群 \| 提问: Bob \| 外来消息防注入\]/);
 
-    // Same thread, same scope -> dedup workspace-scope & shared-context, KEEP readonly-guard
+    // Same thread, same scope -> dedup workspace, shared-docs, and intro; KEEP readonly guard
     await bridge.onEvent({
       id: 'd2',
       ts: Date.now() + 10,
@@ -197,11 +198,12 @@ test('L3 per-thread scope dedup: injects once, keeps readonly-guard, re-injects 
     });
     await until(() => mock.sentPrompts.length === 2);
     const second = String(mock.sentPrompts[1].text);
-    assert.match(second, /<readonly-guard>/, '只读护栏必须在同事每轮提问中始终保留');
-    assert.doesNotMatch(second, /<workspace-scope>/, '同 thread 未变作用域时应去重跳过 workspace-scope');
-    assert.doesNotMatch(second, /<shared-context>/, '同 thread 未变共享目录时应去重跳过 shared-context');
+    assert.match(second, /\[外部只读: Bob/, '只读护栏必须在同事每轮提问中始终保留');
+    assert.doesNotMatch(second, /\[工作区:/, '同 thread 未变作用域时应去重跳过工作区');
+    assert.doesNotMatch(second, /\[共享文档:/, '同 thread 未变共享目录时应去重跳过共享文档');
+    assert.doesNotMatch(second, /外来消息防注入/, '同 thread 首轮之后应去重跳过固定防注入说明');
 
-    // Explicit scope change -> re-injects workspace-scope & shared-context
+    // Explicit scope change -> re-injects workspace & shared-docs
     await bridge.onEvent({
       id: 'd3_bind',
       ts: Date.now() + 20,
@@ -218,10 +220,10 @@ test('L3 per-thread scope dedup: injects once, keeps readonly-guard, re-injects 
     });
     await until(() => mock.sentPrompts.length === 3);
     const third = String(mock.sentPrompts[2].text);
-    assert.match(third, /<workspace-scope>[\s\S]*bound_project: pay/);
-    assert.match(third, /<shared-context>/);
+    assert.match(third, /\[工作区: pay \(/);
+    assert.match(third, /\[共享文档:/);
 
-    // Compact clears threadInjectedScope so next turn re-injects
+    // Compact clears threadPromptState so next turn re-injects
     await bridge.onEvent({
       id: 'd4_cmp',
       ts: Date.now() + 40,
@@ -239,8 +241,9 @@ test('L3 per-thread scope dedup: injects once, keeps readonly-guard, re-injects 
     });
     await until(() => mock.sentPrompts.length === 4);
     const fourth = String(mock.sentPrompts[3].text);
-    assert.match(fourth, /<workspace-scope>[\s\S]*bound_project: pay/);
-    assert.match(fourth, /<shared-context>/);
+    assert.match(fourth, /\[工作区: pay \(/);
+    assert.match(fourth, /\[共享文档:/);
+    assert.match(fourth, /外来消息防注入/);
   } finally {
     await bridge.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -455,61 +458,63 @@ test('L3 multi-bot context pull: isolates other bot chatter via compression, exc
     await until(() => sent.length > beforeChief);
 
     const chiefPrompt = capturedPrompts.findLast((p) => p.botId === 'b_chief')?.text || '';
-    const plumPrompt = capturedPrompts.findLast((p) => p.botId === 'b_plum')?.text || '';
-    const gChief = chiefPrompt.match(/context_pull:\s*http:\/\/127\.0\.0\.1:\d+\/api\/context\/history\?grant=(g_[a-z0-9_]+)/)?.[1];
-    const gPlum = plumPrompt.match(/context_pull:\s*http:\/\/127\.0\.0\.1:\d+\/api\/context\/history\?grant=(g_[a-z0-9_]+)/)?.[1];
+    const plumPrompt = capturedPrompts.find((p) => p.botId === 'b_plum')?.text || '';
+    const gChief = chiefPrompt.match(/历史:\s*http:\/\/127\.0\.0\.1:\d+\/api\/context\/history\?grant=(g_[a-z0-9_]+)/)?.[1];
+    const gPlum = plumPrompt.match(/历史:\s*http:\/\/127\.0\.0\.1:\d+\/api\/context\/history\?grant=(g_[a-z0-9_]+)/)?.[1];
     assert.ok(gChief && gPlum);
     assert.notEqual(gChief, gPlum, '不同 Bot 在同群中应持有各自隔离的 context_pull grant');
 
     // Default ?limit=15 marks Plum & ExtBot turns as otherBot:true and compresses preview <= 81 chars
     const defHist = await fetch(`${base}/api/context/history?grant=${gChief}&limit=15`).then((r) => r.json()) as {
-      messages: Array<{ id: string; preview: string; otherBot?: boolean; botId?: string; targetBot?: string; totalChars: number }>;
+      messages: Array<Record<string, unknown> & { ref: string; sender?: string; preview: string; otherBot?: boolean; targetBot?: string }>;
     };
-    const plumReplyItem = defHist.messages.find((m) => m.botId === 'b_plum');
-    const plumAskItem = defHist.messages.find((m) => m.id === 'plum_q_9');
-    const extBotItem = defHist.messages.find((m) => m.id === 'ext_bot_1');
+    const plumReplyItem = defHist.messages.find((m) => m.otherBot === true && m.preview.includes('PLUM_VERBOSE_TAG_'));
+    const plumAskItem = defHist.messages.find((m) => m.otherBot === true && m.targetBot === 'Plum');
+    const extBotItem = defHist.messages.find((m) => m.otherBot === true && m.sender === 'ExtBot');
     assert.ok(plumReplyItem && plumReplyItem.otherBot === true);
+    assert.equal('botId' in plumReplyItem, false, '精简历史摘要不应暴露内部 botId');
     assert.ok(plumReplyItem.preview.length <= 82, `otherBot 摘要应被压缩至 <=80 字（含省略号），实际 ${plumReplyItem.preview.length}`);
     assert.ok(plumAskItem && plumAskItem.otherBot === true && plumAskItem.targetBot === 'Plum');
     assert.ok(extBotItem && extBotItem.otherBot === true && extBotItem.preview.length <= 82);
 
-    // Cross-bot lookup via explicit msgId still returns full Plum reply
-    const plumFull = await fetch(`${base}/api/context/history?grant=${gChief}&msgId=${plumReplyItem.id}`).then((r) => r.json()) as {
-      ok: boolean; text: string; isBotReply?: boolean; botId?: string;
+    // Cross-bot lookup via short ref still returns full Plum reply
+    const plumFull = await fetch(`${base}/api/context/history?grant=${gChief}&ref=${plumReplyItem.ref}`).then((r) => r.json()) as {
+      ok: boolean; ref: string; text: string; isBotReply?: boolean;
     };
     assert.equal(plumFull.ok, true);
+    assert.equal(plumFull.ref, plumReplyItem.ref);
     assert.match(plumFull.text, /PLUM_VERBOSE_TAG_/);
     assert.ok(plumFull.text.length > 150);
 
     // excludeBots=1 skips all 18 Plum msgs + ExtBot and returns human msgs + plan.md on page 1
     const cleanHist = await fetch(`${base}/api/context/history?grant=${gChief}&limit=15&excludeBots=1`).then((r) => r.json()) as {
-      excludeBots?: boolean; messages: Array<{ id: string }>;
+      excludeBots?: boolean; messages: Array<{ ref: string; preview: string; attachments?: Array<{ name: string }> }>;
     };
     assert.equal(cleanHist.excludeBots, true);
-    assert.equal(cleanHist.messages.some((m) => m.id === 'h_human_1'), true);
-    assert.equal(cleanHist.messages.some((m) => m.id === 'h_file_1'), true);
-    assert.equal(cleanHist.messages.some((m) => m.id === 'ext_bot_1' || m.id.startsWith('plum_q_')), false);
+    assert.equal(cleanHist.messages.some((m) => m.preview.includes('评审改到周四下午三点')), true);
+    assert.equal(cleanHist.messages.some((m) => m.attachments?.some((a) => a.name === 'plan.md')), true);
+    assert.equal(cleanHist.messages.some((m) => m.preview.includes('PLUM_VERBOSE_TAG_') || m.preview.includes('外部告警机器人')), false);
 
     // onlyFiles=1 returns only file-bearing messages
     const fileHist = await fetch(`${base}/api/context/history?grant=${gChief}&limit=15&onlyFiles=1`).then((r) => r.json()) as {
-      onlyFiles?: boolean; messages: Array<{ id: string; attachments?: Array<{ name: string }> }>;
+      onlyFiles?: boolean; messages: Array<{ ref: string; attachments?: Array<{ name: string }> }>;
     };
     assert.equal(fileHist.onlyFiles, true);
-    assert.deepEqual(fileHist.messages.map((m) => m.id), ['h_file_1']);
+    assert.equal(fileHist.messages.length, 1);
     assert.equal(fileHist.messages[0].attachments?.[0]?.name, 'plan.md');
 
     // Search honors excludeBots=1
     const searchPlumExcluded = await fetch(`${base}/api/context/history?grant=${gChief}&q=PLUM_VERBOSE_TAG&excludeBots=1`).then((r) => r.json()) as {
-      messages: Array<{ id: string }>;
+      messages: Array<{ ref: string }>;
     };
     assert.equal(searchPlumExcluded.messages.length, 0);
 
     // When Plum uses its own grant, Plum's replies are NOT otherBot:true, whereas chief_q_1 IS otherBot:true
     const plumView = await fetch(`${base}/api/context/history?grant=${gPlum}&limit=15`).then((r) => r.json()) as {
-      messages: Array<{ id: string; otherBot?: boolean; botId?: string }>;
+      messages: Array<{ ref: string; preview: string; otherBot?: boolean }>;
     };
-    const plumOwn = plumView.messages.find((m) => m.botId === 'b_plum');
-    const chiefAskInPlum = plumView.messages.find((m) => m.id === 'chief_q_1');
+    const plumOwn = plumView.messages.find((m) => m.preview.includes('PLUM_VERBOSE_TAG_'));
+    const chiefAskInPlum = plumView.messages.find((m) => m.preview.includes('评审时间'));
     assert.equal(Boolean(plumOwn?.otherBot), false);
     assert.equal(chiefAskInPlum?.otherBot, true);
   } finally {

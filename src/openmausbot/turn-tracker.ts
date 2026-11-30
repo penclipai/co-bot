@@ -466,7 +466,18 @@ export function createTurnTracker(
             return;
           }
           const delayMs = Math.min(5000, 800 * (2 ** Math.min(3, errCount - 1)));
-          await new Promise((r) => setTimeout(r, delayMs));
+          await new Promise<void>((resolve) => {
+            const onAbort = (): void => {
+              clearTimeout(timer);
+              resolve();
+            };
+            const timer = setTimeout(() => {
+              watchAc.signal.removeEventListener('abort', onAbort);
+              resolve();
+            }, delayMs);
+            timer.unref?.();
+            watchAc.signal.addEventListener('abort', onAbort, { once: true });
+          });
         }
       }
     })().catch(() => {});

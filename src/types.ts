@@ -10,6 +10,15 @@ export type ExternalReplyMode = 'inline' | 'draft_first';
 export type SanitizeMentionsMode = 'all' | 'dangerous' | 'none';
 export type LongReplyFormat = 'auto' | 'html' | 'md' | 'both';
 
+export interface ImagesConfig {
+  compress: boolean;
+  maxDimension: number;
+  maxInline: number;
+  maxPerTurn: number;
+  maxInlineBytes: number;
+  maxInlinePixels: number;
+}
+
 export interface LoggerLike {
   log?: (...args: unknown[]) => void;
   info?: (...args: unknown[]) => void;
@@ -138,6 +147,7 @@ export interface AppConfig {
   web: WebConfig;
   selfChat: SelfChatConfig;
   chats: ChatsConfig;
+  images: ImagesConfig;
   projects: ProjectConfig[];
   sharedContextDir: string;
   sharedContextPullIntervalMs: number;

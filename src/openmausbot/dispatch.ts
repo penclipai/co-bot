@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { formatLinkCardSnippet } from '../core/channel-contract.ts';
 import { assemblePromptContext } from '../core/chat-context.ts';
 import { formatForwardedFull, formatForwardedSummary } from '../core/context-pull.ts';
+import { formatImageNotesBlock } from '../core/image-guard.ts';
 import { formatReadonlyGuardBlock } from '../core/inbound-policy.ts';
 import { formatProjectContextBlock, resolveProjectBinding } from '../core/projects.ts';
 import { attachBotBadge } from '../core/security.ts';
@@ -94,7 +95,16 @@ async function buildPromptContext(
     injectRecent = bridge.chats.injectRecentContext === true,
     contextWindow,
     botId = '',
-  }: { skipSelfQuote?: boolean; injectRecent?: boolean; contextWindow?: number; botId?: string } = {},
+    includeIntro = true,
+    prevPullState = null,
+  }: {
+    skipSelfQuote?: boolean;
+    injectRecent?: boolean;
+    contextWindow?: number;
+    botId?: string;
+    includeIntro?: boolean;
+    prevPullState?: Partial<Omit<import('./types.ts').ThreadPromptState, 'scopeSig' | 'introSent'>> | null;
+  } = {},
 ) {
   if (!ev?.chat?.id) {
     return {
@@ -104,6 +114,7 @@ async function buildPromptContext(
       quotedAttachments: [],
       contextAttachments: [],
       consumedSelfMsgIds: [] as string[],
+      pullState: null,
     };
   }
   const common = {
@@ -116,6 +127,28 @@ async function buildPromptContext(
     skipSelfQuote,
     recentAttachmentWindowMs: bridge.chats.recentAttachmentWindowMs,
     maxAutoAttachments: bridge.chats.maxAutoAttachments,
+    includeIntro,
+    prevPullState,
+    resolvePullHintState: bridge.imContext?.getPullHintState
+      ? (info: {
+          oldestMsgId: string | null;
+          hasTruncated: boolean;
+          hasOlder: boolean;
+          availableCount: number;
+          availableFiles: number;
+          pullOnly: boolean;
+          prevState?: Partial<Omit<import('./types.ts').ThreadPromptState, 'scopeSig' | 'introSent'>> | null;
+        }) => (
+          bridge.imContext?.getPullHintState?.(String(ev.chat.id), {
+            ...info,
+            ...(botId ? { botId } : {}),
+            readonly: Boolean(chatCtx?.readonly),
+            allowCrossChat: Boolean(!chatCtx?.isExternal && !chatCtx?.readonly && (!bridge.chiefBotId || botId === bridge.chiefBotId)),
+            triggerText: String(ev.text || ''),
+            prevState: info.prevState ?? prevPullState,
+          }) ?? null
+        )
+      : undefined,
     resolvePullHint: bridge.imContext?.getContextPullHint
       ? (info: {
           oldestMsgId: string | null;
@@ -266,15 +299,19 @@ export async function dispatchToBot(
     && typeof bridge.imContext?.hasLoopbackPull === 'function'
     && !bridge.imContext.hasLoopbackPull(),
   );
+  const skipScope = ctxInfo.preformattedHeader !== undefined;
+  const prevThread = skipScope ? undefined : bridge.threadPromptState.get(threadId);
   const promptCtx = ctxInfo.preformattedHeader !== undefined
-    ? { header: ctxInfo.preformattedHeader, quotedMsg: null, recentMsgs: [], quotedAttachments: [], contextAttachments: [] }
+    ? { header: ctxInfo.preformattedHeader, quotedMsg: null, recentMsgs: [], quotedAttachments: [], contextAttachments: [], pullState: null }
     : await buildPromptContext(bridge, ctxInfo.ev, ctxInfo, {
         skipSelfQuote: Boolean(!isExternal && replyToOmbId),
         injectRecent: !ctxInfo.delegationReq && (bridge.chats.injectRecentContext === true || noLoopbackPull),
         contextWindow: noLoopbackPull ? Math.min(6, Number(bridge.chats.contextWindow) || 6) : bridge.chats.contextWindow,
         botId: bot.id,
+        includeIntro: !prevThread?.introSent,
+        prevPullState: prevThread ?? null,
       });
-  const { uploads, transcripts } = await claimUploads(
+  const { uploads, transcripts, imageNotes } = await claimUploads(
     bridge,
     imMsgId,
     quotedId,
@@ -292,7 +329,7 @@ export async function dispatchToBot(
     if (fwd.messages.length <= 4 && fullFwd.length <= 360) {
       extras.push(fullFwd);
     } else {
-      extras.push(`${formatForwardedSummary(fwd)}（查完整记录请用 msgId=${ctxInfo.ev.id}）`);
+      extras.push(formatForwardedSummary(fwd));
     }
   }
   if (transcripts.length) {
@@ -301,7 +338,18 @@ export async function dispatchToBot(
       extras.push(`[语音转写 · ${tr.name}${dur}] ${tr.text}`);
     }
   }
-  const skipScope = ctxInfo.preformattedHeader !== undefined;
+  if (imageNotes.length) {
+    const attChatId = ctxInfo.originChatId || bridge.selfChat;
+    const isSelfOwner = !ctxInfo.isExternal && !ctxInfo.readonly && (!bridge.chiefBotId || bot.id === bridge.chiefBotId);
+    const attachmentBaseUrl = (attChatId && bridge.imContext?.getAttachmentPullUrl)
+      ? bridge.imContext.getAttachmentPullUrl(attChatId, bot.id, isSelfOwner ? 'owner_all' : 'single')
+      : '';
+    const notesBlock = formatImageNotesBlock(imageNotes, {
+      hasPullApi: Boolean(bridge.imContext?.hasLoopbackPull?.()),
+      attachmentBaseUrl,
+    });
+    if (notesBlock) extras.push(notesBlock);
+  }
   if (!skipScope) bridge.sharedContext.triggerRefresh();
   const projectAsk = ctxInfo.explicitProject ? `${ctxInfo.explicitProject} ${text}` : text;
   const { project, source } = skipScope
@@ -323,16 +371,14 @@ export async function dispatchToBot(
   const scopeSig = skipScope
     ? ''
     : JSON.stringify({
-        project: project?.path ?? '',
-        source,
+        scopeText: `${projectBlock}\0${sharedBlock}`,
         isExternal,
         isReadonly: Boolean(ctxInfo.readonly),
-        sharedDir: bridge.sharedContext.isAvailable() ? bridge.sharedContext.dir : '',
       });
-  const includeScope = !skipScope && bridge.threadInjectedScope.get(threadId) !== scopeSig;
-  const buildOutbound = (withScope: boolean): { mode?: 'goal'; outboundText: string; emptyGoal?: boolean } => {
+  const includeScope = !skipScope && prevThread?.scopeSig !== scopeSig;
+  const buildOutbound = (withScope: boolean, headerOverride = promptCtx.header || ''): { mode?: 'goal'; outboundText: string; emptyGoal?: boolean } => {
     const scopeText = withScope ? `${projectBlock}${sharedBlock}` : '';
-    const contextBlock = `${guardBlock}${scopeText}${promptCtx.header || ''}${extras.length ? `${extras.join('\n')}\n\n` : ''}`;
+    const contextBlock = `${guardBlock}${scopeText}${headerOverride}${extras.length ? `${extras.join('\n')}\n\n` : ''}`;
     const res = ctxInfo.readonly
       ? { outboundText: `${contextBlock}${text}` }
       : prepareSlashOutbound(text, contextBlock);
@@ -342,6 +388,7 @@ export async function dispatchToBot(
     }
     return res;
   };
+  let activePromptCtx = promptCtx;
   let prepared = buildOutbound(includeScope);
   if (prepared.emptyGoal) {
     const who = bridge.botPrefix(bot.id, bot.name, { isGroup });
@@ -393,11 +440,21 @@ export async function dispatchToBot(
       const err = e as OmbHttpError;
       if (isExternal && err?.status === 404 && ctxInfo.originChatId) {
         bridge.releasePendingThread(acquiredThreadId);
-        bridge.threadInjectedScope.delete(threadId);
+        bridge.clearThreadPromptState(threadId);
         bridge.chatThreads.delete(`${ctxInfo.originChatId}:${bot.id}`);
         const refreshed = await bridge.ensureChatThread(ctxInfo.originChatId, ctxInfo.chatType, ctxInfo.chatName || '', bot);
         threadId = refreshed.threadId;
-        if (!skipScope && !includeScope) prepared = buildOutbound(true);
+        if (!skipScope) {
+          activePromptCtx = await buildPromptContext(bridge, ctxInfo.ev, ctxInfo, {
+            skipSelfQuote: Boolean(!isExternal && replyToOmbId),
+            injectRecent: !ctxInfo.delegationReq && (bridge.chats.injectRecentContext === true || noLoopbackPull),
+            contextWindow: noLoopbackPull ? Math.min(6, Number(bridge.chats.contextWindow) || 6) : bridge.chats.contextWindow,
+            botId: bot.id,
+            includeIntro: true,
+            prevPullState: null,
+          });
+          prepared = buildOutbound(true, activePromptCtx.header || '');
+        }
         acquiredThreadId = threadId;
         bridge.acquirePendingThread(acquiredThreadId);
         receipt = await sendReq(threadId, prepared);
@@ -416,8 +473,15 @@ export async function dispatchToBot(
   }
 
   if (!skipScope) {
-    bridge.threadInjectedScope.set(threadId, scopeSig);
-    trimMapCap(bridge.threadInjectedScope, 200);
+    bridge.threadPromptState.set(threadId, {
+      scopeSig,
+      introSent: true,
+      pullUrl: activePromptCtx.pullState?.pullUrl ?? prevThread?.pullUrl ?? '',
+      availCount: activePromptCtx.pullState?.availCount ?? prevThread?.availCount ?? 0,
+      availFiles: activePromptCtx.pullState?.availFiles ?? prevThread?.availFiles ?? 0,
+      externalSig: activePromptCtx.pullState?.externalSig ?? prevThread?.externalSig ?? '',
+    });
+    trimMapCap(bridge.threadPromptState, 200);
   }
   const ctxStore = bridge.imContext?.store ?? bridge.localContextStore;
   if (imMsgId) ctxStore.markDispatched(ctxInfo.originChatId, [imMsgId], { botId: bot.id, botName: shownName });

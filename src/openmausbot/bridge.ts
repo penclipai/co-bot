@@ -8,7 +8,7 @@ import { SharedContextManager } from '../core/shared-context.ts';
 import { clip } from '../format.ts';
 import type {
   ChannelAction, ChannelCapabilities, ChatType, ChatsConfig, ChatsMode,
-  InboundAttachment, InboundEvent, LongReplyFormat, ProjectConfig, ProjectRef, QuietHoursConfig, TelemetryEvent,
+  ImagesConfig, InboundAttachment, InboundEvent, LongReplyFormat, ProjectConfig, ProjectRef, QuietHoursConfig, TelemetryEvent,
 } from '../types.ts';
 import { buildBridgeStatus, startBridgeLifecycle, stopBridgeLifecycle, syncBridgeQuietTimer } from './bridge-lifecycle.ts';
 import { extractCardInfo } from './cards.ts';
@@ -46,7 +46,7 @@ import type {
   CompactChatContext, FileMsgEntry, ImContextService, InFlightTurnMeta, KnownChatSummary,
   MsgRoute, OmbBot, OmbGroup, OmbHttpError, OmbTargetBot, OmbTaskSummary, OutboundBufferItem,
   PendingCard, PendingFollowUp, PendingSendBack, PendingTaskPick, PrivateDraft, QueuedTurnEntry,
-  QuietQueueItem, TurnTrackerHandle,
+  QuietQueueItem, ThreadPromptState, TurnTrackerHandle,
 } from './types.ts';
 
 export { extractCardInfo, inQuietHours };
@@ -107,6 +107,7 @@ export class OpenMausBotBridge {
   commandRegistry: CommandRegistry | null;
   now: () => number;
   chats: ChatsConfig;
+  images: ImagesConfig;
   projects: ProjectConfig[];
   chatProjects = new Map<string, ProjectRef>();
   sharedContext: SharedContextManager;
@@ -133,7 +134,7 @@ export class OpenMausBotBridge {
   pendingMediaTimer: ReturnType<typeof setTimeout> | null = null;
   pendingMediaTarget: OmbTargetBot | null = null;
   contextWarnedThreads = new Set<string>();
-  threadInjectedScope = new Map<string, string>();
+  threadPromptState = new Map<string, ThreadPromptState>();
   lastAutoCompactAt = new Map<string, number>();
   draftStore: DraftStore;
   lastPrivateDraftId: string | null = null;
@@ -234,6 +235,7 @@ export class OpenMausBotBridge {
     outPrefix = '',
     imContext = null,
     chats = {},
+    images = {},
     projects = [],
     sharedContextDir = '',
     sharedContextPullIntervalMs = 300_000,
@@ -291,6 +293,10 @@ export class OpenMausBotBridge {
     this.chats = {
       ...defaults.chats,
       ...(chats && typeof chats === 'object' ? chats : {}),
+    };
+    this.images = {
+      ...defaults.images,
+      ...(images && typeof images === 'object' ? images : {}),
     };
     this.chats.collaborators = normalizeCollaborators(this.chats.collaborators);
     const projectBaseDir = dataDir ? path.dirname(path.resolve(dataDir)) : process.cwd();
@@ -542,6 +548,10 @@ export class OpenMausBotBridge {
   supportsImages(): boolean {
     const caps = this.channelCaps();
     return this.supportsFiles() && caps?.images !== false;
+  }
+
+  clearThreadPromptState(threadId?: string | null): void {
+    if (threadId) this.threadPromptState.delete(threadId);
   }
 
   emitTelemetry(type: string, data: Record<string, unknown> = {}): void {

@@ -237,7 +237,7 @@ export function resolveProjectBinding({
 /** 构造注入给 OpenMausBot 的工作目录边界说明。 */
 export function formatProjectContextBlock({
   project = null,
-  source = 'none',
+  source: _source = 'none',
   isExternal = false,
   isReadonly = false,
 }: {
@@ -247,24 +247,10 @@ export function formatProjectContextBlock({
   isReadonly?: boolean;
 } = {}): string {
   if (project?.path) {
-    return [
-      '<workspace-scope>',
-      `bound_project: ${project.name}`,
-      `workspace_path: ${project.path}`,
-      `scope_source: ${source}`,
-      'scope_rule: restrict code/repository inspection to workspace_path only; do NOT scan unrelated local directories.',
-      '</workspace-scope>',
-      '',
-    ].join('\n') + '\n';
+    return `[工作区: ${project.name} (${project.path}) · 仅限此目录内查阅]\n\n`;
   }
   if (isExternal || isReadonly) {
-    return [
-      '<workspace-scope>',
-      'bound_project: none',
-      'scope_rule: no project directory is bound to this chat; answer only from conversation context and shared docs if provided. Do NOT browse unrelated local codebases.',
-      '</workspace-scope>',
-      '',
-    ].join('\n') + '\n';
+    return '[工作区: 无 · 仅基于对话与共享文档作答，勿扫本地目录]\n\n';
   }
   return '';
 }

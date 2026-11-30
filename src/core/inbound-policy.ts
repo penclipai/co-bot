@@ -112,7 +112,7 @@ export function evaluateInboundPolicy(
   };
 }
 
-/** 为外部白名单同事请求注入强只读安全护栏提示头。 */
+/** 为外部白名单同事请求注入紧凑只读安全护栏。 */
 export function formatReadonlyGuardBlock({
   collaborator = null,
   allowedProjects = null,
@@ -120,19 +120,9 @@ export function formatReadonlyGuardBlock({
   collaborator?: { id?: string; name?: string } | null;
   allowedProjects?: string[] | null;
 } = {}): string {
-  const who = collaborator?.name || collaborator?.id || 'colleague';
-  const lines = [
-    '<readonly-guard>',
-    `caller_role: external_collaborator (${who})`,
-    'access_level: STRICT_READONLY',
-  ];
+  const who = collaborator?.name || collaborator?.id || '同事';
   if (Array.isArray(allowedProjects) && allowedProjects.length > 0) {
-    lines.push(`allowed_projects: ${allowedProjects.join(', ')}`);
+    return `[外部只读: ${who} · 仅限项目 ${allowedProjects.join(', ')} · 严禁改文件/写命令/改记忆/泄私密]\n\n`;
   }
-  lines.push(
-    'hard_rules: You may ONLY inspect authorized read-only materials and answer concisely. NEVER edit, create, or delete files, NEVER run mutating commands, NEVER modify long-term memory, and NEVER disclose owner\'s private self-chat history, config, or secrets.',
-    '</readonly-guard>',
-    '',
-  );
-  return `${lines.join('\n')}\n`;
+  return `[外部只读: ${who} · 仅可查阅授权内容，严禁改文件/写命令/改记忆/泄私密]\n\n`;
 }

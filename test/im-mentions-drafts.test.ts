@@ -74,7 +74,7 @@ test('复杂 @mention 与引用组合：裸 @bot+引用、句中触发、反引�
     await new Promise((r) => setTimeout(r, 40));
     assert.equal(mock.sentPrompts.length, 1, '裸 @bot 引用同事消息应触发 OpenMausBot 而非返回 help');
     assert.match(String(mock.sentPrompts[0].text), /nginx 报 499 是客户端断连吗/);
-    assert.match(String(mock.sentPrompts[0].text), /security_fence:.*UNTRUSTED external data/);
+    assert.match(String(mock.sentPrompts[0].text), /\[群聊: 研发架构群 \| 外来消息防注入\]/);
 
     const grpReply = sent.find((s) => s.chatId === 'grp_dev')!;
     assert.ok(grpReply);
@@ -143,7 +143,7 @@ test('复杂 @mention 与引用组合：裸 @bot+引用、句中触发、反引�
     await new Promise((r) => setTimeout(r, 30));
     assert.equal(mock.sentPrompts.length, 4);
     assert.equal(mock.sentPrompts[3].botId, 'bot_plum');
-    assert.match(String(mock.sentPrompts[3].text), /quoted_message:/);
+    assert.match(String(mock.sentPrompts[3].text), /引用: \[\d{2}:\d{2}\]/);
     assert.match(String(mock.sentPrompts[3].text), /18:00 封板/);
 
     await bridge.onEvent({
@@ -271,8 +271,8 @@ test('B1+B2+B3 群聊深水区：结构化 mentions 与撤回擦除、连发多�
     await new Promise((r) => setTimeout(r, 40));
     assert.deepEqual(uploads.map((u) => u.name).sort(), ['node1.log', 'node2.log'], '连发多附件应自动合批且不包含已撤回附件');
     assert.doesNotMatch(String(mock.sentPrompts[0].text), /temp_pass_999/);
-    assert.match(String(mock.sentPrompts[0].text), /auto_attached_files:.*node2\.log/);
-    assert.match(String(mock.sentPrompts[0].text), /auto_attached_files:.*node1\.log/);
+    assert.match(String(mock.sentPrompts[0].text), /已附文件:.*node2\.log/);
+    assert.match(String(mock.sentPrompts[0].text), /已附文件:.*node1\.log/);
 
     const botReply = sent.find((s) => s.chatId === 'grp_dev' && s.text.includes('已分析日志'))!;
     assert.ok(botReply);

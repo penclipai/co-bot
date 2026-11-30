@@ -332,8 +332,9 @@ test('ChatContextStore, redact/clipSummary, and chats config defaults', () => {
     recentMsgs: recent.slice(0, 3),
     privateReply: true,
   });
-  assert.match(block, /<im-context>/);
-  assert.match(block, /reply_destination: self_chat_private/);
+  assert.match(block, /\[群聊: 测试群/);
+  assert.match(block, /仅回自聊/);
+  assert.doesNotMatch(block, /chat_id:|reply_destination:|<im-context>/);
   assert.doesNotMatch(block, /sk-1234567890abcdef/);
 
   fakeNow += 200_000;

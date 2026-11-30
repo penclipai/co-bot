@@ -92,7 +92,7 @@ test('protocol hardening: InboundQuote normalization, sync/mismatch checks, and 
   });
   assert.equal(assembled.quotedMsg?.id, 'm_orig_9');
   assert.equal(assembled.quotedMsg?.senderName, 'Alice');
-  assert.match(assembled.header, /quoted_message:/);
+  assert.match(assembled.header, /引用: \[\d{2}:\d{2}\]/);
   assert.match(assembled.header, /Alice.*为什么网关返回 502？/);
   assert.deepEqual(store.findMember('grp_100', 'Alice'), { id: 'u_alice', name: 'Alice' });
 });

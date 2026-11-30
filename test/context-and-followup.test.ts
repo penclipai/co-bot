@@ -266,31 +266,39 @@ test('Context E2E: forwards (single & merged), oversized chunked pull, self-chat
     await until(() => omb.prompts.length >= 1 && sent.some((s) => s.chatId === 'chat_self' && s.text.includes('确认向「运维群」追问 @Alice')));
 
     const grpPrompt = omb.prompts[0].text;
-    assert.match(grpPrompt, /chat_id: grp_ops/);
+    assert.doesNotMatch(grpPrompt, /chat_id:/);
     assert.equal(grpPrompt.includes('START_MARKER'), false, 'L3 默认 pull-only 不预注入历史超大转发正文');
     assert.equal(grpPrompt.includes('故障群讨论'), false, 'L3 默认 pull-only 不预注入历史合并转发摘要');
     assert.equal(omb.uploads.length, 0, 'L3 默认不对未引用群文件自动提前下载上传');
-    assert.match(grpPrompt, /context_pull: http:\/\/127\.0\.0\.1:\d+\/api\/context\/history\?grant=g_[a-z0-9_]+ \(available=2, files=1\)/);
+    assert.match(grpPrompt, /历史: http:\/\/127\.0\.0\.1:\d+\/api\/context\/history\?grant=g_[a-z0-9_]+ \(2条, 1附件/);
     // Verify scanAndRedactOutbound never masks grant= as secret_kv!
     assert.equal(scanAndRedactOutbound(grpPrompt).text.includes('grant=g_'), true);
 
     // Scenario B: On-demand /api/context/history & /api/context/attachment pull
-    const pullUrlM = grpPrompt.match(/context_pull:\s*(http:\/\/127\.0\.0\.1:\d+\/api\/context\/history\?grant=([a-z0-9_]+))/);
+    const pullUrlM = grpPrompt.match(/历史:\s*(http:\/\/127\.0\.0\.1:\d+\/api\/context\/history\?grant=([a-z0-9_]+))/);
     assert.ok(pullUrlM);
     const pullBase = pullUrlM[1];
     const grantVal = pullUrlM[2];
     const attBase = `${baseUrl}/api/context/attachment?grant=${grantVal}`;
 
-    // 0) Latest summary list & structured attachments metadata
+    // 0) Latest summary list uses short ref, omits ts/botId/truncated:false, and still supports attachment metadata
     const pList = await fetch(`${pullBase}&limit=10`).then((r) => r.json()) as {
-      ok: boolean; messages: Array<{ id: string; attachments?: Array<{ id: string; name: string }> }>;
+      ok: boolean; messages: Array<Record<string, unknown> & { ref: string; preview: string; attachments?: Array<{ name: string }> }>;
     };
     assert.equal(pList.ok, true);
-    const mergedItem = pList.messages.find((m) => m.id === 'grp_merged_1');
-    assert.equal(mergedItem?.attachments?.[0]?.id, 'att_heap');
-    assert.equal(mergedItem?.attachments?.[0]?.name, 'heap.log');
+    const mergedItem = pList.messages.find((m) => m.attachments?.some((a) => a.name === 'heap.log'))!;
+    assert.ok(mergedItem && /^\d+$/.test(mergedItem.ref));
+    assert.equal('ts' in mergedItem, false);
+    assert.equal('botId' in mergedItem, false);
 
-    // 0.5) On-demand attachment pull (JSON preview + raw bytes + error guards)
+    // 0.5) Gateway auto-resolves &file=heap.log without msgId/attId (and keeps legacy msgId/attId compat)
+    const attByFile = await fetch(`${attBase}&file=heap.log`).then((r) => r.json()) as {
+      ok: boolean; mode: string; ref: string; name: string; text?: string; localPath?: string;
+    };
+    assert.equal(attByFile.ok, true);
+    assert.equal(attByFile.ref, mergedItem.ref);
+    assert.equal(attByFile.name, 'heap.log');
+    assert.equal(attByFile.text, 'log line\n');
     const attJson = await fetch(`${attBase}&msgId=grp_merged_1&attId=att_heap`).then((r) => r.json()) as {
       ok: boolean; mode: string; name: string; text?: string; localPath?: string;
     };
@@ -319,28 +327,29 @@ test('Context E2E: forwards (single & merged), oversized chunked pull, self-chat
     const p2 = await fetch(`${pullBase}&msgId=grp_fwd_huge&offset=${p1.nextOffset}&limit=6000`).then((r) => r.json()) as {
       ok: boolean; text: string; hasMore: boolean;
     };
-    assert.equal(p2.hasMore, false);
+    assert.equal(Boolean(p2.hasMore), false);
     assert.match(p2.text, /END_MARKER/);
     assert.equal(p2.text.includes('ghp_1234567890'), false, '全文拉取接口必须执行敏感凭证脱敏');
 
-    // 2) Full merged forward record via msgId=grp_merged_1
-    const pm = await fetch(`${pullBase}&msgId=grp_merged_1`).then((r) => r.json()) as { text: string };
+    // 2) Full merged forward record via short ref= (and legacy msgId=)
+    const pm = await fetch(`${pullBase}&ref=${mergedItem.ref}`).then((r) => r.json()) as { text: string; ref: string };
+    assert.equal(pm.ref, mergedItem.ref);
     assert.match(pm.text, /合并转发记录 · 故障群讨论（共 5 条）/);
     assert.match(pm.text, /第 5 条补充详情/);
     assert.equal(pm.text.includes('supersecretvalue123'), false, '合并转发详情也必须脱敏');
 
     // 3) History pagination merges remote channel.getHistory and filters out recalled messages
     const ph = await fetch(`${pullBase}&before=grp_fwd_huge&limit=10`).then((r) => r.json()) as {
-      messages: Array<{ id: string; preview: string }>;
+      messages: Array<{ ref: string; preview: string }>;
     };
-    assert.equal(ph.messages.some((m) => m.id === 'hist_1' && !m.preview.includes('secret_db_token_999')), true);
-    assert.equal(ph.messages.some((m) => m.id === 'hist_recalled'), false, '已撤回历史不得在翻页中返回');
+    assert.equal(ph.messages.some((m) => m.preview.includes('ERR_POOL_900') && !m.preview.includes('secret_db_token_999')), true);
+    assert.equal(ph.messages.some((m) => m.preview.includes('这条已撤回消息不应返回')), false, '已撤回历史不得在翻页中返回');
 
     // 4) Keyword search within scoped chat
     const pq = await fetch(`${pullBase}&q=heap.log`).then((r) => r.json()) as {
-      messages: Array<{ id: string }>;
+      messages: Array<{ ref: string; attachments?: Array<{ name: string }> }>;
     };
-    assert.equal(pq.messages.some((m) => m.id === 'grp_merged_1'), true);
+    assert.equal(pq.messages.some((m) => m.attachments?.some((a) => a.name === 'heap.log')), true);
 
     // 5) Missing / wrong grant rejected cleanly + rate limit enforcement
     const noGrant = await fetch(`http://127.0.0.1:${(web.server!.address() as AddressInfo).port}/api/context/history`);
@@ -465,17 +474,17 @@ test('Context E2E: forwards (single & merged), oversized chunked pull, self-chat
     assert.equal(selfFwdPrompt.includes('订单导出报错 504'), true, '自聊显式转发前文应直接内联打包注入');
     assert.equal(selfFwdPrompt.includes('网关超时配置只有 5s'), true, '自聊合并转发也应直接内联打包注入');
     assert.equal(selfFwdPrompt.includes('个人银行卡密码笔记'), false, '自聊私人笔记绝不能混入转发上下文');
-    assert.match(selfFwdPrompt, /context_pull: http:\/\/127\.0\.0\.1:\d+\/api\/context\/history\?grant=g_[a-z0-9_]+/);
+    assert.match(selfFwdPrompt, /历史: http:\/\/127\.0\.0\.1:\d+\/api\/context\/history\?grant=g_[a-z0-9_]+/);
 
     const selfPullM = selfFwdPrompt.match(/grant=(g_[a-z0-9_]+)/)!;
     assert.ok(selfPullM);
     const selfHistAllowed = await fetch(`${baseUrl}/api/context/history?grant=${selfPullM[1]}&limit=10`).then((r) => r.json()) as {
-      messages: Array<{ id: string }>;
+      messages: Array<{ preview: string }>;
     };
-    assert.equal(selfHistAllowed.messages.some((m) => m.id === 'self_fwd_1'), true);
-    assert.equal(selfHistAllowed.messages.some((m) => m.id === 'self_fwd_2'), true);
+    assert.equal(selfHistAllowed.messages.some((m) => m.preview.includes('订单导出报错 504')), true);
+    assert.equal(selfHistAllowed.messages.some((m) => m.preview.includes('网关超时配置只有 5s')), true);
 
-    // Next unrelated self-chat query must NOT re-inject consumed forwards or report available=2
+    // Next unrelated self-chat query must NOT re-inject consumed forwards or repeat unchanged URL
     await pushInbound!({
       msgId: 'self_unrelated',
       chatId: 'chat_self',
@@ -488,7 +497,7 @@ test('Context E2E: forwards (single & merged), oversized chunked pull, self-chat
     await until(() => omb.prompts.length > promptCountBeforeSelfFwd + 1);
     const unrelatedPrompt = omb.prompts.at(-1)!.text;
     assert.equal(unrelatedPrompt.includes('订单导出报错 504'), false, '已消费转发消息不得重复注入后续无关提问');
-    assert.equal(unrelatedPrompt.includes('available=2'), false, '已消费自聊转发不得在后续提问再次计入 available');
+    assert.equal(unrelatedPrompt.includes('2条'), false, '已消费自聊转发不得在后续提问再次计入条数');
 
     // Self-chat context_pull grant must still refuse reading # 备忘 personal note (history & attachment)!
     const noteDetail = await fetch(`${baseUrl}/api/context/history?grant=${selfPullM[1]}&msgId=self_note_1`);
@@ -571,6 +580,109 @@ test('WebSimTransport supports forwarded messages, structured outbound mentions 
   } finally {
     await sim.stop();
     await web.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ContextPull 网关自动补全 &chat= 群名消歧、&file= 无 ID 取件与精简字段', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cobot-pull-resolve-'));
+  const tinyPng = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Z0n8AAAAASUVORK5CYII=',
+    'base64',
+  );
+  const chan = defineChannelPlugin({
+    name: 'mock-resolve',
+    capabilities: { files: true, images: true, history: false },
+    create() {
+      return {
+        async start() {},
+        async send() { return 'out_1'; },
+        async sendFile() { return 'out_f1'; },
+        async stop() {},
+        async download(att: { id: string }, savePath: string) {
+          fs.mkdirSync(path.dirname(savePath), { recursive: true });
+          if (att.id === 'att_txt') fs.writeFileSync(savePath, 'gateway-resolved-notes', 'utf8');
+          else if (att.id === 'att_png') fs.writeFileSync(savePath, tinyPng);
+        },
+      };
+    },
+  });
+  const k = new Kernel({ config: { web: { host: '127.0.0.1', port: 0 }, dataDir: dir, chats: {} } as RawConfig });
+  k.use(webPlugin);
+  k.use(chan);
+  k.use(imContextPlugin);
+  await k.start();
+  try {
+    const web = k.get<{ server: http.Server }>('web');
+    const imCtx = k.get<{
+      recordInbound: (ev: Record<string, unknown>) => unknown;
+      getPullHintState: (chatId: string, opts: Record<string, unknown>) => { hint: string };
+    }>('imContext');
+    const now = Date.now();
+    imCtx.recordInbound({ id: 's_1', ts: now - 5000, chat: { id: 'self', type: 'self', name: '自聊' }, sender: { id: 'me', name: '我', isSelf: true }, text: '自聊触发' });
+    imCtx.recordInbound({ id: 'a_1', ts: now - 4000, chat: { id: 'grp_dup_a', type: 'group', name: '项目群' }, sender: { id: 'u1', name: 'Alice', isSelf: false }, text: 'A群消息 Alpha' });
+    imCtx.recordInbound({
+      id: 'b_1',
+      ts: now - 3000,
+      chat: { id: 'grp_dup_b', type: 'group', name: '项目群' },
+      sender: { id: 'u2', name: 'Bob', isSelf: false },
+      text: 'B群消息 Beta',
+      attachments: [
+        { id: 'att_txt', msgId: 'b_1', name: 'notes.txt', type: 'file', mime: 'text/plain' },
+        { id: 'att_png', msgId: 'b_1', name: 'screen.png', type: 'image', mime: 'image/png' },
+      ],
+    });
+    imCtx.recordInbound({ id: 'u_1', ts: now - 2000, chat: { id: 'grp_unique', type: 'group', name: '运维独立群' }, sender: { id: 'u3', name: 'Carol', isSelf: false }, text: '运维告警恢复' });
+
+    const { hint } = imCtx.getPullHintState('self', {
+      allowCrossChat: true,
+      oldestMsgId: 's_1',
+      hasOlder: false,
+      triggerText: '帮我看下项目群和运维独立群',
+    });
+    const grant = hint.match(/grant=(g_[a-z0-9_]+)/)?.[1];
+    assert.ok(grant, `应生成 owner_all grant，实际 hint=${hint}`);
+    const base = `http://127.0.0.1:${(web.server.address() as AddressInfo).port}`;
+
+    // 1. /api/context/chats 省略原始 chatId，重名群按 #2 消歧
+    const chatsRes = await fetch(`${base}/api/context/chats?grant=${grant}`).then((r) => r.json()) as {
+      ok: boolean; chats: Array<Record<string, unknown> & { name: string }>;
+    };
+    assert.equal(chatsRes.ok, true);
+    assert.equal(chatsRes.chats.every((c) => !('chatId' in c)), true, '会话列表不得暴露原始 chatId');
+    assert.equal(chatsRes.chats.some((c) => c.name === '项目群#1'), true);
+    assert.equal(chatsRes.chats.some((c) => c.name === '项目群#2'), true);
+
+    // 2. &chat= 唯一群名 / 消歧群名 / 重名歧义 400 + 响应字段精简
+    const dupRes = await fetch(`${base}/api/context/history?grant=${grant}&chat=${encodeURIComponent('项目群#2')}`).then((r) => r.json()) as {
+      ok: boolean; messages: Array<Record<string, unknown> & { preview: string }>;
+    };
+    assert.equal(dupRes.ok, true);
+    assert.equal(dupRes.messages.some((m) => m.preview.includes('B群消息 Beta')), true);
+    const m0 = dupRes.messages[0];
+    assert.equal('ts' in m0 || 'botId' in m0 || 'chatId' in m0 || 'truncated' in m0, false, '消息摘要应省略 ts/botId/chatId/truncated:false');
+
+    const ambigRes = await fetch(`${base}/api/context/history?grant=${grant}&chat=${encodeURIComponent('项目群')}`);
+    assert.equal(ambigRes.status, 400, '重名裸群名应返回 400 并提示候选标签');
+
+    const uniqRes = await fetch(`${base}/api/context/history?grant=${grant}&chat=${encodeURIComponent('运维独立群')}`).then((r) => r.json()) as {
+      messages: Array<{ preview: string }>;
+    };
+    assert.equal(uniqRes.messages.some((m) => m.preview.includes('运维告警恢复')), true);
+
+    // 3. &chat=&file= 仅凭文件名取件（无 msgId/attId），并验证 &raw=1 回退原图
+    const txtRes = await fetch(`${base}/api/context/attachment?grant=${grant}&chat=${encodeURIComponent('项目群#2')}&file=notes.txt`);
+    assert.equal(txtRes.status, 200);
+    const txtBody = await txtRes.json() as { ok: boolean; name: string; text: string };
+    assert.equal(txtBody.ok, true);
+    assert.equal(txtBody.name, 'notes.txt');
+    assert.equal(txtBody.text.includes('gateway-resolved-notes'), true);
+
+    const rawPngRes = await fetch(`${base}/api/context/attachment?grant=${grant}&chat=${encodeURIComponent('项目群#2')}&file=screen.png&raw=1`);
+    assert.equal(rawPngRes.status, 200);
+    assert.equal(rawPngRes.headers.get('content-type'), 'image/png');
+  } finally {
+    await k.stop();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

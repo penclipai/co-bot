@@ -159,6 +159,7 @@ export const imContextPlugin: KernelPlugin<{ chats?: Partial<ChatsConfig> }> = {
       isRecalled: (cid, mid) => store.isRecalled(cid, mid),
       searchCached: (cid, query, lim) => store.searchMessages(cid, query, lim),
       getChatType: (cid) => store.getChatMeta(cid)?.type ?? 'direct',
+      ...(cfg?.images ? { images: cfg.images } : {}),
       onTelemetry: (data) => ctx.emit('bridge:event', { type: 'context_pull', ts: Date.now(), ...data }),
       onGrantsChanged: pullGrantsFile
         ? (grants) => {
@@ -191,13 +192,13 @@ export const imContextPlugin: KernelPlugin<{ chats?: Partial<ChatsConfig> }> = {
       return isLoopbackUrl(url) ? url : null;
     };
 
-    const getContextPullHint: NonNullable<ImContextService['getContextPullHint']> = (chatId, info) => {
+    const getPullHintState: NonNullable<ImContextService['getPullHintState']> = (chatId, info) => {
       const isSelf = store.getChatMeta(chatId)?.type === 'self';
       const allowCross = Boolean(isSelf && info.allowCrossChat && !info.readonly);
       const externalChats = allowCross
         ? listChats().filter((c) => c.type !== 'self' && c.id !== chatId)
         : [];
-      return pullManager.formatPullHint(chatId, {
+      return pullManager.buildPullHintState(chatId, {
         baseUrl: resolveLoopbackWebUrl(),
         oldestMsgId: info.oldestMsgId,
         hasTruncated: info.hasTruncated,
@@ -211,7 +212,19 @@ export const imContextPlugin: KernelPlugin<{ chats?: Partial<ChatsConfig> }> = {
         allowCrossChat: allowCross,
         triggerText: info.triggerText || '',
         externalChats,
+        prevState: info.prevState ?? null,
       });
+    };
+
+    const getContextPullHint: NonNullable<ImContextService['getContextPullHint']> = (chatId, info) => (
+      getPullHintState(chatId, info).hint
+    );
+
+    const getAttachmentPullUrl: NonNullable<ImContextService['getAttachmentPullUrl']> = (chatId, botId = null, scope = 'single') => {
+      const base = resolveLoopbackWebUrl();
+      if (!base) return '';
+      const grant = pullManager.getGrant(chatId, botId, scope);
+      return `${base.replace(/\/+$/, '')}/api/context/attachment?grant=${grant}`;
     };
 
     const buildPromptContext: ImContextService['buildPromptContext'] = (opts2) => assemblePromptContext({
@@ -238,7 +251,9 @@ export const imContextPlugin: KernelPlugin<{ chats?: Partial<ChatsConfig> }> = {
       resolveMessage,
       getHistory,
       listChats: () => store.listChats(),
+      getPullHintState,
       getContextPullHint,
+      getAttachmentPullUrl,
       buildPromptContext,
       hasLoopbackPull: () => Boolean(resolveLoopbackWebUrl()),
       stats: () => ({

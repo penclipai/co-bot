@@ -16,12 +16,12 @@ import type {
 } from '../types.ts';
 import {
   collectAllMsgAttachments,
-  collectContextAttachments,
   redactSecrets,
 } from './context-pull.ts';
 import {
   assemblePromptContext,
   buildQuoteFallbackMessage,
+  collectContextAttachments,
   formatImContextBlock,
   isAudioAttachment,
   SELF_NOTE_PREFIX_RE,

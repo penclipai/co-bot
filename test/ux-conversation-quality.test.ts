@@ -338,7 +338,7 @@ test('UX regression: @bot summary suppresses pre-tool opening chatter and delive
 
     assert.equal(sent.length, 1, '@bot summary 应抑制中间拉取开场白，仅发终态纪要');
     assert.equal(sent[0].text.includes('我先拉取'), false);
-    assert.match(sentPrompts[0] || '', /直接输出纪要正文/);
+    assert.match(sentPrompts[0] || '', /用中文输出精炼只读纪要（仅给本人看），直接输出正文/);
   } finally {
     await bridge.stop();
     await omb.close();

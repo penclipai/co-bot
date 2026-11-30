@@ -117,7 +117,7 @@ test('Unit 1 (P0): PEM redaction across mdSplit/mdClip, H1 secret redaction, fol
         });
         assert.equal(omb.sentToOmb.length, 1, 'targeted colleague reply should resume follow-up');
         const promptText = String(omb.sentToOmb[0]?.text ?? '');
-        assert.match(promptText, /<readonly-guard>[\s\S]*access_level:\s*STRICT_READONLY/i, 'follow-up resume must force readonly guard');
+        assert.match(promptText, /\[外部只读: 同事[^\]]*严禁改文件\/写命令/, 'follow-up resume must force readonly guard');
         assert.match(promptText, /<external-followup-reply[^>]*untrusted="true"[\s\S]*报错是 502 Bad Gateway[\s\S]*<\/external-followup-reply>/);
       } finally {
         await b.stop();

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { AppConfig, RawConfig } from './types.ts';
+import type { AppConfig, ImagesConfig, RawConfig } from './types.ts';
 import { normalizeCollaborators } from './core/inbound-policy.ts';
 import { normalizeProjectsConfig } from './core/projects.ts';
 import { levenshtein, parseHHMM } from './openmausbot/mentions.ts';
@@ -93,6 +93,14 @@ export const defaults: AppConfig = {
     passiveMentionAlert: false,
     collaboratorBot: '',
   },
+  images: {
+    compress: true,
+    maxDimension: 1600,
+    maxInline: 2,
+    maxPerTurn: 8,
+    maxInlineBytes: 1_500_000,
+    maxInlinePixels: 2_500_000,
+  },
   projects: [],
   sharedContextDir: '',
   sharedContextPullIntervalMs: 300_000,
@@ -158,6 +166,7 @@ export function validateConfig(rawConfig: unknown = {}): { ok: boolean; errors: 
   const selfChat = asObj(raw.selfChat);
   const qh = asObj(selfChat?.quietHours);
   const ch = asObj(raw.chats);
+  const img = asObj(raw.images);
 
   if (raw.openmausbot !== undefined && !omb) errors.push('openmausbot 必须为对象');
   if (raw.channel !== undefined && typeof raw.channel !== 'string' && !asObj(raw.channel)) errors.push('channel 必须为字符串或对象');
@@ -165,6 +174,7 @@ export function validateConfig(rawConfig: unknown = {}): { ok: boolean; errors: 
   if (raw.selfChat !== undefined && !selfChat) errors.push('selfChat 必须为对象');
   if (selfChat?.quietHours !== undefined && !qh) errors.push('selfChat.quietHours 必须为对象');
   if (raw.chats !== undefined && !ch) errors.push('chats 必须为对象');
+  if (raw.images !== undefined && !img) errors.push('images 必须为对象');
   if (raw.dataDir !== undefined && (typeof raw.dataDir !== 'string' || !raw.dataDir.trim())) errors.push('dataDir 必须为非空字符串');
 
   checkUnknownKeys(raw, defaults, '', warnings);
@@ -174,6 +184,7 @@ export function validateConfig(rawConfig: unknown = {}): { ok: boolean; errors: 
   checkUnknownKeys(selfChat, defaults.selfChat, 'selfChat', warnings);
   checkUnknownKeys(qh, defaults.selfChat.quietHours, 'selfChat.quietHours', warnings);
   checkUnknownKeys(ch, defaults.chats, 'chats', warnings);
+  checkUnknownKeys(img, defaults.images, 'images', warnings);
 
   if (omb?.url !== undefined) {
     try {
@@ -287,6 +298,24 @@ export function validateConfig(rawConfig: unknown = {}): { ok: boolean; errors: 
     }
   }
 
+  if (img) {
+    if (img.compress !== undefined && typeof img.compress !== 'boolean') {
+      errors.push('images.compress 必须为布尔值');
+    }
+    if (img.maxDimension !== undefined) {
+      const md = img.maxDimension;
+      if (typeof md !== 'number' || !Number.isInteger(md) || (md !== 0 && md < 256)) {
+        errors.push(`images.maxDimension 须为 0（关闭）或不少于 256 的整数，当前为「${String(md)}」`);
+      }
+    }
+    for (const key of ['maxInline', 'maxPerTurn', 'maxInlineBytes', 'maxInlinePixels'] as const) {
+      const val = img[key];
+      if (val !== undefined && (typeof val !== 'number' || !Number.isInteger(val) || val < 0)) {
+        errors.push(`images.${key} 必须为非负整数，当前为「${String(val)}」`);
+      }
+    }
+  }
+
   if (raw.projects !== undefined) {
     if (typeof raw.projects !== 'object' || raw.projects === null) {
       errors.push('projects 必须为数组或对象');
@@ -380,6 +409,7 @@ export function loadConfig(argv: string[] = process.argv.slice(2), explicitFile?
   const rawSelf = asObj(raw.selfChat);
   const rawQh = asObj(rawSelf?.quietHours);
   const rawChats = asObj(raw.chats);
+  const rawImages = asObj(raw.images);
   const sharedDirTrimmed = typeof raw.sharedContextDir === 'string' ? raw.sharedContextDir.trim() : '';
 
   const cfg: AppConfig = {
@@ -403,6 +433,10 @@ export function loadConfig(argv: string[] = process.argv.slice(2), explicitFile?
       allowChatIds: Array.isArray(rawChats?.allowChatIds) ? [...(rawChats.allowChatIds as string[])] : [...defaults.chats.allowChatIds],
       denyChatIds: Array.isArray(rawChats?.denyChatIds) ? [...(rawChats.denyChatIds as string[])] : [...defaults.chats.denyChatIds],
       triggerAliases: Array.isArray(rawChats?.triggerAliases) ? [...(rawChats.triggerAliases as string[])] : [...defaults.chats.triggerAliases],
+    },
+    images: {
+      ...defaults.images,
+      ...(rawImages as Partial<ImagesConfig>),
     },
     projects: normalizeProjectsConfig(raw.projects ?? defaults.projects, base),
     sharedContextDir: sharedDirTrimmed ? path.resolve(base, sharedDirTrimmed) : defaults.sharedContextDir,

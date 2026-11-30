@@ -121,15 +121,10 @@ export class SharedContextManager {
     this.refreshNow().catch(() => {});
   }
 
-  /** 返回 2 行共享目录指针；仅告知只读参考与写入自聊确认红线。 */
+  /** 返回单行共享目录指针；仅告知按需只读参考与写回自聊确认红线。 */
   formatPromptPointer(): string {
     if (!this.isAvailable()) return '';
-    return [
-      '<shared-context>',
-      `shared_docs_dir: ${this.dir} (team docs, conventions, shared memory; inspect on demand, never write back without owner confirmation in self-chat; personal memory & self-chat stay local)`,
-      '</shared-context>',
-      '',
-    ].join('\n') + '\n';
+    return `[共享文档: ${this.dir} · 按需只读参考，写回须自聊确认]\n\n`;
   }
 
   status(): SharedContextStatus {

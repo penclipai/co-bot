@@ -2,6 +2,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isAudioAttachment } from '../core/channel-contract.ts';
 import { sanitizeExternalMentions, SELF_NOTE_PREFIX_RE } from '../core/chat-context.ts';
+import {
+  type ImageNoteItem,
+  type StagedImageItem,
+  executeStagedImagePipeline,
+  inferImageMime,
+  isImageAttachment,
+  probeImageDimensions,
+  sha256Hex,
+} from '../core/image-guard.ts';
 import { attachBotBadge, detectInternalOpsLeak, formatExternalBotPrefix, redactTextFileBeforeSend, scanAndRedactOutbound } from '../core/security.ts';
 import { clip, fileSafe, mdClip, mdSplit, plain, safeAttachmentName } from '../format.ts';
 import type { ChannelAction, ChannelSendOptions, InboundAttachment } from '../types.ts';
@@ -14,14 +23,6 @@ import { allocateInboxRef } from './inbox.ts';
 import { compactChatCtx, rememberBounded, trimMapCap, unscopeMsgKey } from './mentions.ts';
 import { buildLongReplyFilename, buildReplyHtml, extractMarkdownTitle, pickLongReplyFormat } from './reply-html.ts';
 import type { BridgeChatContext, CompactChatContext, MsgRoute, OmbMessage, PrivateDraft } from './types.ts';
-
-const IMAGE_MIME: Record<string, string> = {
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.gif': 'image/gif',
-  '.webp': 'image/webp',
-};
 
 const MIME_EXT: Record<string, string> = {
   'image/png': '.png',
@@ -102,7 +103,7 @@ export interface ClaimedTranscript {
   text: string;
 }
 
-/** 认领入站与上下文携带的图片/音频/文件附件，完成下载、语音转写及 OpenMausBot 上传。 */
+/** 认领入站与上下文携带的图片/音频/文件附件，执行图片预算与旁路摘要、语音转写及 OpenMausBot 上传。 */
 export async function claimUploads(
   bridge: OpenMausBotBridge,
   mid: string | null,
@@ -111,21 +112,26 @@ export async function claimUploads(
   contextAttachments: InboundAttachment[] = [],
   errChatId: string | null = null,
   { allowPendingFileMsgs = true }: { allowPendingFileMsgs?: boolean } = {},
-): Promise<{ uploads: ClaimedUpload[]; transcripts: ClaimedTranscript[] }> {
-  const entries: Array<{ msgId: string; entry: { chatId: string; atts: InboundAttachment[]; used: boolean } }> = [];
-  const pushResolved = (rawId: string | null) => {
+): Promise<{ uploads: ClaimedUpload[]; transcripts: ClaimedTranscript[]; imageNotes: ImageNoteItem[] }> {
+  const entries: Array<{
+    msgId: string;
+    priority: 0 | 1 | 2;
+    entry: { chatId: string; atts: InboundAttachment[]; used: boolean };
+  }> = [];
+  const ctxStore = bridge.imContext?.store ?? bridge.localContextStore;
+  const pushResolved = (rawId: string | null, priority: 0 | 1) => {
     if (!rawId) return;
     const hit = bridge.getFileMsg(originChatId, rawId);
     if (hit && !entries.some((x) => x.entry === hit.entry)) {
-      entries.push({ msgId: unscopeMsgKey(hit.key).msgId, entry: hit.entry });
+      const msgId = unscopeMsgKey(hit.key).msgId;
+      entries.push({ msgId, priority, entry: hit.entry });
     }
   };
-  pushResolved(mid);
-  pushResolved(quotedId);
+  pushResolved(mid, 0);
+  pushResolved(quotedId, 1);
   if (allowPendingFileMsgs && !entries.length && (!Array.isArray(contextAttachments) || !contextAttachments.length)) {
     const now = bridge.now();
     const winMs = Math.max(0, Number(bridge.chats.recentAttachmentWindowMs) || 120_000);
-    const ctxStore = bridge.imContext?.store ?? bridge.localContextStore;
     for (const [k, entry] of bridge.fileMsgs) {
       if (!entry.used && now - entry.at <= winMs && (!originChatId || !entry.chatId || entry.chatId === originChatId)) {
         const msgId = unscopeMsgKey(k).msgId;
@@ -133,14 +139,28 @@ export async function claimUploads(
         if (storedMsg && !storedMsg.isForwarded && !storedMsg.forwarded && SELF_NOTE_PREFIX_RE.test(String(storedMsg.text || '').trim())) {
           continue;
         }
-        entries.push({ msgId, entry });
+        entries.push({ msgId, priority: 2, entry });
       }
     }
   }
   const uploaded: ClaimedUpload[] = [];
   const transcripts: ClaimedTranscript[] = [];
+  const imageNotes: ImageNoteItem[] = [];
+  interface DownloadedStagedImage extends StagedImageItem {
+    att: InboundAttachment;
+    dest: string;
+    buf: Buffer;
+  }
+  const stagedImages: DownloadedStagedImage[] = [];
+  const stagedFiles: Array<{ name: string; rawName: string; dest: string; buf: Buffer; mime: string }> = [];
   const seenKeys = new Set<string>();
-  const processOne = async (attIdKey: string, chatIdForPath: string, msgIdForPath: string, a: InboundAttachment): Promise<void> => {
+  const processOne = async (
+    attIdKey: string,
+    chatIdForPath: string,
+    msgIdForPath: string,
+    a: InboundAttachment,
+    priority: 0 | 1 | 2,
+  ): Promise<void> => {
     if (!a || a.id == null) return;
     if (seenKeys.has(attIdKey)) return;
     seenKeys.add(attIdKey);
@@ -177,16 +197,31 @@ export async function claimUploads(
         transcripts.push({ name: a.name || safe, durationSec: a.durationSec, text: directTranscript });
       }
       const buf = fs.readFileSync(dest);
-      const ext = path.extname(safe).toLowerCase();
-      const mime = a.mime || IMAGE_MIME[ext] || 'application/octet-stream';
-      const isImg = mime.startsWith('image/') && Boolean(IMAGE_MIME[ext] || MIME_EXT[mime.toLowerCase()]);
-      const res = isImg
-        ? await bridge.client.uploadImage(buf, mime)
-        : await bridge.client.uploadFile(a.name || safe, buf, mime);
-      uploaded.push({
-        kind: isImg ? 'image' : 'file',
+      if (isImageAttachment({ name: a.name || safe, mime: a.mime })) {
+        const effMime = inferImageMime(a.name || safe, a.mime);
+        const dims = probeImageDimensions(buf);
+        stagedImages.push({
+          attId: String(a.id),
+          msgId: String(a.msgId ?? msgIdForPath),
+          chatId: effChatId,
+          name: a.name || safe,
+          mime: effMime,
+          size: buf.length,
+          sha256: sha256Hex(buf),
+          ...(dims ?? {}),
+          priority,
+          att: a,
+          dest,
+          buf,
+        });
+        return;
+      }
+      stagedFiles.push({
         name: a.name || safe,
-        path: res?.path || res?.url || dest,
+        rawName: String(a.name || safe),
+        dest,
+        buf,
+        mime: a.mime || 'application/octet-stream',
       });
     } catch (e) {
       const failTarget = errChatId || bridge.selfChat;
@@ -196,21 +231,63 @@ export async function claimUploads(
     }
   };
 
-  for (const { msgId, entry } of entries) {
+  for (const { msgId, priority, entry } of entries) {
     entry.used = true;
     for (const a of entry.atts) {
       const cid = a.chatId || entry.chatId || originChatId || '';
-      await processOne(`${cid}:${a.msgId ?? msgId}:${a.id}`, cid, msgId, a);
+      await processOne(`${cid}:${a.msgId ?? msgId}:${a.id}`, cid, msgId, a, priority);
     }
   }
   if (Array.isArray(contextAttachments) && contextAttachments.length) {
     for (const a of contextAttachments) {
       const msgIdForPath = a.msgId || quotedId || 'q';
       const cid = a.chatId || originChatId || '';
-      await processOne(`${cid}:${msgIdForPath}:${a.id}`, cid, msgIdForPath, a);
+      const isTriggerAtt = Boolean(mid && msgIdForPath === mid);
+      const isQuotedAtt = Boolean(quotedId && msgIdForPath === quotedId);
+      const priority: 0 | 1 | 2 = isTriggerAtt ? 0 : (isQuotedAtt ? 1 : 2);
+      await processOne(`${cid}:${msgIdForPath}:${a.id}`, cid, msgIdForPath, a, priority);
     }
   }
-  return { uploads: uploaded, transcripts };
+
+  if (stagedImages.length) {
+    const res = await executeStagedImagePipeline(stagedImages, {
+      config: bridge.images,
+      uploadInline: async (item) => {
+        const r = await bridge.client.uploadImage(item.buf, item.mime);
+        return r?.path || r?.url || item.dest;
+      },
+      onUploadError: async (item, e) => {
+        const failTarget = errChatId || bridge.selfChat;
+        if (failTarget) {
+          await bridge.say(`📎 附件 ${item.name} 上传失败：${formatOmbError(e)}`, { targetChatId: failTarget });
+        }
+      },
+    });
+    uploaded.push(...res.uploaded);
+    imageNotes.push(...res.notes);
+    bridge.emitTelemetry('image_pipeline', {
+      chatId: originChatId || null,
+      summary: `total=${res.stats.total} deduped=${res.stats.deduped} inline=${res.stats.inline} compressed=${res.stats.compressed} omitted=${res.stats.omitted}`,
+    });
+  }
+
+  for (const f of stagedFiles) {
+    try {
+      const res = await bridge.client.uploadFile(f.name, f.buf, f.mime);
+      uploaded.push({
+        kind: 'file',
+        name: f.name,
+        path: res?.path || res?.url || f.dest,
+      });
+    } catch (e) {
+      const failTarget = errChatId || bridge.selfChat;
+      if (failTarget) {
+        await bridge.say(`📎 附件 ${f.rawName} 上传失败：${formatOmbError(e)}`, { targetChatId: failTarget });
+      }
+    }
+  }
+
+  return { uploads: uploaded, transcripts, imageNotes };
 }
 
 /** 回传 Bot 生成的图片与文件附件到指定 IM 会话。 */
@@ -849,7 +926,7 @@ export async function maybeWarnHighContext(
         trimMapCap(bridge.lastAutoCompactAt, 200);
         await bridge.client.compact(botId, threadId);
         bridge.contextWarnedThreads.delete(threadId);
-        bridge.threadInjectedScope.delete(threadId);
+        bridge.clearThreadPromptState(threadId);
         const originBanner = formatOriginBanner(chatCtx, bridge.selfChat, bridge.selfChat, '的会话维护');
         await bridge.say(
           `${originBanner}🗜️ 该群隔离上下文已达 ${pct}%（${fmtTokens(ctx.tokens)} / ${fmtTokens(ctx.window)}），已自动后台压缩，群内零打扰。`,

@@ -10,22 +10,17 @@ import type {
   ChatType,
   ForwardedBundle,
   ForwardedMessageItem,
+  ImagesConfig,
   InboundAttachment,
-  InboundEvent,
   LinkCard,
 } from '../types.ts';
+import { compressImageFile, computeResizePlan, isImageAttachment, probeImageDimensions, type CompressImageFn } from './image-guard.ts';
 import { hasBotBadgePrefix, scanAndRedactOutbound } from './security.ts';
 
 type AnyRecord = Record<string, unknown>;
 
 const MAX_FORWARDED_ITEMS = 50;
-const ARTIFACT_REF_RE = /(?:截图|图片|照片|这张图|那张图|几张图|语音|录音|日志|文档|文件|附件|报错|表格|录屏|视频|\b(?:pdf|docx?|xlsx?|pptx?|csv|md|txt|log|png|jpg|webp|zip|json|ya?ml|screenshot|image|file|audio|voice|ocr)\b)/i;
 const TEXT_EXT_RE = /\.(?:txt|md|log|json|csv|tsv|ya?ml|xml|ini|conf|ts|tsx|js|jsx|mjs|cjs|py|sh|sql|html?|css)$/i;
-
-/** 判断消息文本是否显式提及近期文件、截图、语音或报错等实体产物（不含模糊指代词）。 */
-export function hasArtifactReference(text: unknown): boolean {
-  return ARTIFACT_REF_RE.test(String(text ?? ''));
-}
 const EXT_MIME: Record<string, string> = {
   '.txt': 'text/plain; charset=utf-8',
   '.md': 'text/markdown; charset=utf-8',
@@ -61,7 +56,8 @@ function isTextLikeAttachment(name: string, mime: string): boolean {
     || TEXT_EXT_RE.test(name);
 }
 
-function pushMsgAttachments(
+/** 收集单条消息及其合并转发子树中的所有附件（自动去重）。 */
+export function pushMsgAttachments(
   msg: ChatContextMessage,
   out: InboundAttachment[],
   seen: Set<string>,
@@ -99,129 +95,6 @@ export function collectAllMsgAttachments(msg: ChatContextMessage | null | undefi
   const out: InboundAttachment[] = [];
   pushMsgAttachments(msg, out, new Set<string>(), new Set<string>(), Number.MAX_SAFE_INTEGER);
   return out;
-}
-
-/** 收集会话上下文中待随提问提交的多附件（支持被引用消息、合并转发内附件、连发批次及最近转发消息）。 */
-export function collectContextAttachments({
-  triggerEvent,
-  quotedMsg = null,
-  recentMsgs = [],
-  windowMs = 120_000,
-  maxAttachments = 4,
-  allowSelf = false,
-}: {
-  triggerEvent?: Partial<InboundEvent> | null;
-  quotedMsg?: ChatContextMessage | null;
-  recentMsgs?: ChatContextMessage[];
-  windowMs?: number;
-  maxAttachments?: number;
-  allowSelf?: boolean;
-} = {}): { attachments: InboundAttachment[]; sourceMsgIds: string[] } {
-  const empty = { attachments: [] as InboundAttachment[], sourceMsgIds: [] as string[] };
-  if (!triggerEvent || (!allowSelf && triggerEvent?.chat?.type === 'self')) return empty;
-  const cap = Math.max(0, Number(maxAttachments) || 0);
-  const winMs = Math.max(0, Number(windowMs) || 0);
-  if (!cap) return empty;
-
-  const out: InboundAttachment[] = [];
-  const seen = new Set<string>();
-  const srcSet = new Set<string>();
-  const pushFrom = (msg: ChatContextMessage): void => {
-    if (!msg) return;
-    pushMsgAttachments(msg, out, seen, srcSet, cap);
-  };
-
-  if (quotedMsg?.attachments?.length || quotedMsg?.forwarded?.messages?.some((x) => x.attachments?.length)) {
-    pushFrom(quotedMsg);
-    if (winMs > 0 && Array.isArray(recentMsgs) && recentMsgs.length && out.length < cap) {
-      const qTs = Number(quotedMsg.ts) || 0;
-      const qSender = String(quotedMsg.senderId ?? '');
-      const burst: ChatContextMessage[] = [];
-      let qIdx = recentMsgs.findIndex((m) => m?.id === quotedMsg.id);
-      if (qIdx < 0) {
-        qIdx = recentMsgs.findIndex((m) => (Number(m?.ts) || 0) >= qTs);
-        if (qIdx < 0) qIdx = recentMsgs.length;
-      }
-      for (let i = qIdx - 1, gap = 0; i >= 0; i -= 1) {
-        const m = recentMsgs[i];
-        if (!m) continue;
-        if (qTs && m.ts && Math.abs(qTs - m.ts) > winMs) break;
-        if (m.attachments?.length) {
-          if (String(m.senderId ?? '') !== qSender) break;
-          burst.unshift(m);
-          gap = 0;
-        } else {
-          gap += 1;
-          if (gap > 2) break;
-        }
-      }
-      const startFwd = recentMsgs[qIdx]?.id === quotedMsg.id ? qIdx + 1 : qIdx;
-      for (let i = startFwd, gap = 0; i < recentMsgs.length; i += 1) {
-        const m = recentMsgs[i];
-        if (!m) continue;
-        if (qTs && m.ts && Math.abs(m.ts - qTs) > winMs) break;
-        if (m.attachments?.length) {
-          if (String(m.senderId ?? '') !== qSender) break;
-          burst.push(m);
-          gap = 0;
-        } else {
-          gap += 1;
-          if (gap > 2) break;
-        }
-      }
-      for (const m of burst) pushFrom(m);
-    }
-    return { attachments: out, sourceMsgIds: [...srcSet] };
-  }
-
-  if (!quotedMsg && !(triggerEvent?.attachments?.length) && Array.isArray(recentMsgs) && recentMsgs.length) {
-    for (const m of recentMsgs) {
-      if (m && (m.isForwarded || m.forwarded)) pushFrom(m);
-    }
-  }
-
-  if (
-    !quotedMsg
-    && !(triggerEvent?.attachments?.length)
-    && winMs > 0
-    && Array.isArray(recentMsgs)
-    && recentMsgs.length
-    && ARTIFACT_REF_RE.test(String(triggerEvent?.text ?? ''))
-  ) {
-    const trigTs = Number(triggerEvent?.ts) || Date.now();
-    let anchorIdx = -1;
-    for (let i = recentMsgs.length - 1, skipped = 0; i >= 0 && skipped <= 4; i -= 1) {
-      const m = recentMsgs[i];
-      if (!m) continue;
-      if (m.ts && (trigTs - m.ts) > winMs) break;
-      if (m.attachments?.length && !m.isBotReply) {
-        anchorIdx = i;
-        break;
-      }
-      skipped += 1;
-    }
-    if (anchorIdx >= 0) {
-      const anchor = recentMsgs[anchorIdx];
-      const anchorSender = String(anchor.senderId ?? '');
-      const anchorTs = Number(anchor.ts) || trigTs;
-      const burst: ChatContextMessage[] = [anchor];
-      for (let i = anchorIdx - 1, gap = 0; i >= 0; i -= 1) {
-        const m = recentMsgs[i];
-        if (!m) continue;
-        if (m.ts && (anchorTs - m.ts) > winMs) break;
-        if (m.attachments?.length && !m.isBotReply) {
-          if (String(m.senderId ?? '') !== anchorSender) break;
-          burst.unshift(m);
-          gap = 0;
-        } else {
-          gap += 1;
-          if (gap > 2) break;
-        }
-      }
-      for (const m of burst) pushFrom(m);
-    }
-  }
-  return { attachments: out, sourceMsgIds: [...srcSet] };
 }
 
 export function redactSecrets(text: unknown): string {
@@ -376,7 +249,6 @@ export function formatForwardedFull(bundle: ForwardedBundle | null | undefined):
     const m = list[i];
     const who = redactAndClip(m.senderName || m.senderId || '成员', 40);
     const clock = m.ts ? `[${formatClock(m.ts)}] ` : '';
-    const idTag = m.id ? ` (id:${m.id})` : '';
     const parts: string[] = [];
     if (m.text) parts.push(redactSecrets(m.text).replace(/\r\n/g, '\n').trim());
     if (m.linkCard) {
@@ -387,7 +259,7 @@ export function formatForwardedFull(bundle: ForwardedBundle | null | undefined):
     if (m.attachments?.length) {
       parts.push(`[附件: ${m.attachments.map((a) => a.transcript ? `语音:${redactAndClip(a.transcript, 200)}` : a.name).join(', ')}]`);
     }
-    lines.push(`${i + 1}. ${clock}${who}${idTag}: ${parts.join(' ') || '[空消息]'}`);
+    lines.push(`${i + 1}. ${clock}${who}: ${parts.join(' ') || '[空消息]'}`);
   }
   return lines.join('\n');
 }
@@ -441,6 +313,8 @@ export interface ContextPullManagerOptions {
   isRecalled?: (chatId: string, msgId: string) => boolean;
   searchCached?: (chatId: string, query: string, limit: number) => ChatContextMessage[];
   getChatType?: (chatId: string) => string;
+  images?: Partial<ImagesConfig>;
+  compressImage?: CompressImageFn;
   onTelemetry?: (data: Record<string, unknown>) => void;
   onGrantsChanged?: (grants: PersistedPullGrant[]) => void;
   now?: () => number;
@@ -456,11 +330,39 @@ export interface PersistedPullGrant {
   grant: string;
 }
 
-/** 本地只读上下文按需探索管理器：为单会话或主人自聊主协调者颁发句柄 `grant` 并服务全文、向前翻页、搜索与跨群只读列表。 */
+export interface PullHintState {
+  hint: string;
+  pullUrl: string;
+  availCount: number;
+  availFiles: number;
+  externalSig: string;
+}
+
+export interface PullHintOptions {
+  baseUrl?: string | null;
+  oldestMsgId?: string | null;
+  hasTruncated?: boolean;
+  hasOlder?: boolean;
+  channelHasHistory?: boolean;
+  availableCount?: number;
+  availableFiles?: number;
+  pullOnly?: boolean;
+  botId?: string | null;
+  readonly?: boolean;
+  allowCrossChat?: boolean;
+  triggerText?: string;
+  externalChats?: PullChatSummary[];
+  prevState?: Partial<Omit<PullHintState, 'hint'>> | null;
+}
+
+/** 本地只读上下文按需探索管理器：为单会话或主人自聊主协调者颁发句柄 `grant`，自动补全短号/群名/文件名并返回极简 JSON。 */
 export class ContextPullManager {
   #opts: Required<Pick<ContextPullManagerOptions, 'resolveMessage' | 'getHistory' | 'now' | 'maxPerMinute'>> & ContextPullManagerOptions;
   #grantsByChat = new Map<string, string>();
   #grantMeta = new Map<string, { chatId: string; botId: string | null; scope: PullGrantScope; hits: number[] }>();
+  #refToMsg = new Map<string, Map<string, string>>();
+  #msgToRef = new Map<string, Map<string, string>>();
+  #refSeq = new Map<string, number>();
 
   constructor(opts: ContextPullManagerOptions) {
     this.#opts = {
@@ -542,13 +444,74 @@ export class ContextPullManager {
     return chunks.filter(Boolean).join('\n\n') || '[空消息]';
   }
 
-  #formatAttachmentsMeta(msg: ChatContextMessage): Array<{ id: string; name: string; size?: number; mime?: string }> {
+  #formatAttachmentsMeta(msg: ChatContextMessage): Array<{ id: string; name: string; size?: number }> {
     return collectAllMsgAttachments(msg).map((a) => ({
       id: a.id,
       name: a.name,
       ...(a.size ? { size: a.size } : {}),
-      ...(a.mime ? { mime: a.mime } : {}),
     }));
+  }
+
+  #refOf(chatId: string, msgId: string): string {
+    const cid = String(chatId || '').trim();
+    const mid = String(msgId || '').trim();
+    if (!cid || !mid) return mid;
+    let m2r = this.#msgToRef.get(cid);
+    let r2m = this.#refToMsg.get(cid);
+    if (!m2r || !r2m) {
+      m2r = new Map();
+      r2m = new Map();
+      this.#msgToRef.set(cid, m2r);
+      this.#refToMsg.set(cid, r2m);
+    }
+    const existing = m2r.get(mid);
+    if (existing) return existing;
+    const next = String((this.#refSeq.get(cid) ?? 0) + 1);
+    this.#refSeq.set(cid, Number(next));
+    while (m2r.size >= 500) {
+      const oldestMid = m2r.keys().next().value;
+      if (oldestMid === undefined) break;
+      const oldestRef = m2r.get(oldestMid);
+      m2r.delete(oldestMid);
+      if (oldestRef) r2m.delete(oldestRef);
+    }
+    m2r.set(mid, next);
+    r2m.set(next, mid);
+    return next;
+  }
+
+  #resolveMsgRef(chatId: string, rawRef: string): string {
+    const clean = String(rawRef || '').trim();
+    if (!clean) return '';
+    const numRef = clean.startsWith('#') ? clean.slice(1).trim() : clean;
+    if (/^\d+$/.test(numRef)) {
+      const mapped = this.#refToMsg.get(chatId)?.get(numRef);
+      if (mapped) return mapped;
+    }
+    return clean;
+  }
+
+  #buildChatLabelMap(list?: PullChatSummary[]): Map<string, string> {
+    const items = (list ?? this.#opts.listChats?.() ?? [])
+      .filter((c) => c && c.id && this.#opts.getChatType?.(c.id) !== 'self');
+    const totals = new Map<string, number>();
+    const bases = items.map((c) => {
+      const base = redactAndClip(c.name || c.id, 48) || c.id;
+      totals.set(base, (totals.get(base) ?? 0) + 1);
+      return { id: c.id, base };
+    });
+    const seen = new Map<string, number>();
+    const map = new Map<string, string>();
+    for (const { id, base } of bases) {
+      if ((totals.get(base) ?? 0) > 1) {
+        const idx = (seen.get(base) ?? 0) + 1;
+        seen.set(base, idx);
+        map.set(id, `${base}#${idx}`);
+      } else {
+        map.set(id, base);
+      }
+    }
+    return map;
   }
 
   #authenticate(url: URL, remoteAddress: string | undefined): { chatId: string; botId: string | null; scope: PullGrantScope } {
@@ -573,42 +536,54 @@ export class ContextPullManager {
   }
 
   #resolveTargetChatId(auth: { chatId: string; scope: PullGrantScope }, url: URL): string {
-    const reqChatId = String(url.searchParams.get('chatId') || '').trim();
-    if (!reqChatId || reqChatId === auth.chatId) return auth.chatId;
+    const reqChat = String(url.searchParams.get('chat') || url.searchParams.get('chatId') || '').trim();
+    if (!reqChat || reqChat === auth.chatId) return auth.chatId;
     if (auth.scope !== 'owner_all') {
       throw makeHttpError('无权跨会话拉取其他群聊或私聊上下文', 403);
     }
-    return reqChatId;
+    const chats = (this.#opts.listChats?.() ?? []).filter((c) => c && c.id && this.#opts.getChatType?.(c.id) !== 'self');
+    const exactId = chats.find((c) => c.id === reqChat);
+    if (exactId) return exactId.id;
+    const labels = this.#buildChatLabelMap(chats);
+    for (const [cid, label] of labels) {
+      if (label === reqChat || label.toLowerCase() === reqChat.toLowerCase()) return cid;
+    }
+    const low = reqChat.toLowerCase();
+    const exactNames = chats.filter((c) => String(c.name || '').trim().toLowerCase() === low);
+    if (exactNames.length === 1) return exactNames[0].id;
+    const partial = chats.filter((c) => String(c.name || '').toLowerCase().includes(low));
+    if (partial.length === 1) return partial[0].id;
+    if (partial.length > 1) {
+      throw makeHttpError(`会话名「${reqChat}」存在多个匹配，请使用带编号的完整名称：${partial.map((c) => labels.get(c.id) || c.id).join('、')}`, 400);
+    }
+    return reqChat;
   }
 
-  #summarize(msg: ChatContextMessage, currentBotId: string | null = null, previewMax = 240): Record<string, unknown> {
+  #summarize(chatId: string, msg: ChatContextMessage, currentBotId: string | null = null, previewMax = 240): Record<string, unknown> {
     const full = this.#composeFullText(msg);
     const otherBot = isOtherBotMessage(msg, currentBotId);
     const effMax = otherBot ? Math.min(previewMax, 80) : previewMax;
-    const preview = full.length > effMax ? `${full.slice(0, effMax)}…` : full;
+    const isTruncated = full.length > effMax;
+    const preview = isTruncated ? `${full.slice(0, effMax)}…` : full;
     const attachments = this.#formatAttachmentsMeta(msg);
     return {
-      id: msg.id,
-      ts: msg.ts,
+      ref: this.#refOf(chatId, msg.id),
       time: formatClock(msg.ts),
-      sender: redactAndClip(msg.senderName || msg.senderId || (msg.isSelf ? 'me' : 'member'), 40),
+      sender: redactAndClip(msg.senderName || msg.senderId || (msg.isSelf ? '我' : '成员'), 40),
       ...(msg.isBotReply ? { isBotReply: true } : {}),
-      ...(msg.botId ? { botId: msg.botId } : {}),
       ...(msg.targetBotName ? { targetBot: redactAndClip(msg.targetBotName, 40) } : {}),
       ...(otherBot ? { otherBot: true } : {}),
       ...(msg.isForwarded ? { isForwarded: true } : {}),
       ...(msg.forwarded ? { forwardedCount: msg.forwarded.messages.length } : {}),
       preview,
-      totalChars: full.length,
-      truncated: full.length > effMax,
+      ...(isTruncated ? { truncated: true, totalChars: full.length } : {}),
       ...(attachments.length ? { attachments } : {}),
     };
   }
 
-  /** 生成注入 prompt 的单行按需拉取入口指针；非本机可达、协作者只读或无扩展历史时返回空字符串。 */
-  formatPullHint(
-    chatId: string,
-    {
+  /** 构建按需拉取状态及紧凑提示文本，支持同线程增量去重。 */
+  buildPullHintState(chatId: string, opts: PullHintOptions): PullHintState {
+    const {
       baseUrl,
       oldestMsgId,
       hasTruncated = false,
@@ -622,23 +597,11 @@ export class ContextPullManager {
       allowCrossChat = false,
       triggerText = '',
       externalChats = [],
-    }: {
-      baseUrl?: string | null;
-      oldestMsgId?: string | null;
-      hasTruncated?: boolean;
-      hasOlder?: boolean;
-      channelHasHistory?: boolean;
-      availableCount?: number;
-      availableFiles?: number;
-      pullOnly?: boolean;
-      botId?: string | null;
-      readonly?: boolean;
-      allowCrossChat?: boolean;
-      triggerText?: string;
-      externalChats?: PullChatSummary[];
-    },
-  ): string {
-    if (!baseUrl || readonly) return '';
+      prevState = null,
+    } = opts;
+    if (!baseUrl || readonly) {
+      return { hint: '', pullUrl: '', availCount: 0, availFiles: 0, externalSig: '' };
+    }
     const activeExternal = allowCrossChat
       ? externalChats.filter((c) => c && c.id && c.id !== chatId && (c.count > 0 || (c.fileCount ?? 0) > 0))
       : [];
@@ -646,46 +609,84 @@ export class ContextPullManager {
     const hasPullable = (pullOnly
       ? (availableCount > 0 || hasTruncated || hasOlder || channelHasHistory)
       : (hasTruncated || hasOlder || channelHasHistory)) || crossTriggered;
-    if (!hasPullable) return '';
+    if (!hasPullable) {
+      return { hint: '', pullUrl: '', availCount: 0, availFiles: 0, externalSig: '' };
+    }
     const scope: PullGrantScope = crossTriggered ? 'owner_all' : 'single';
     const grant = this.getGrant(chatId, botId, scope);
-    const baseClean = baseUrl.replace(/\/+$/, '');
-    const endpoint = `${baseClean}/api/context/history?grant=${grant}`;
-    const meta: string[] = [];
-    if (availableCount > 0) meta.push(`available=${availableCount}`);
-    if (availableFiles > 0) meta.push(`files=${availableFiles}`);
-    if (hasTruncated) meta.push('truncated');
-    if (!pullOnly && hasOlder && oldestMsgId) meta.push(`before=${oldestMsgId}`);
-    if (availableCount === 0 && !hasOlder && channelHasHistory) meta.push('remote_history');
-    const baseHint = meta.length ? `context_pull: ${endpoint} (${meta.join(', ')})` : `context_pull: ${endpoint}`;
-    if (crossTriggered && activeExternal.length > 0) {
-      const preview = activeExternal.slice(0, 4).map((c) => {
-        const label = c.name && c.name !== c.id ? `${c.id}:${c.name}` : c.id;
-        return `${label}(${c.count}${c.fileCount ? `,f=${c.fileCount}` : ''})`;
-      }).join(', ');
-      return `${baseHint} | external_chats=${activeExternal.length} [${preview}], chats_url=${baseClean}/api/context/chats?grant=${grant}`;
+    const endpoint = `${baseUrl.replace(/\/+$/, '')}/api/context/history?grant=${grant}`;
+    const labels = this.#buildChatLabelMap(activeExternal);
+    const preview = activeExternal.slice(0, 4).map((c) => {
+      const label = labels.get(c.id) || redactAndClip(c.name || c.id, 48);
+      return `${label}(${c.count}${c.fileCount ? `,${c.fileCount}附件` : ''})`;
+    }).join(', ');
+    const externalSig = activeExternal.map((c) => `${labels.get(c.id) || c.id}:${c.count}:${c.fileCount || 0}`).join('|');
+
+    if (prevState?.pullUrl && prevState.pullUrl === endpoint) {
+      const countsUnchanged = !hasTruncated
+        && availableCount === (prevState.availCount ?? 0)
+        && availableFiles === (prevState.availFiles ?? 0);
+      const extUnchanged = !crossTriggered || externalSig === (prevState.externalSig ?? '');
+      if (countsUnchanged && extUnchanged) {
+        return { hint: '', pullUrl: endpoint, availCount: availableCount, availFiles: availableFiles, externalSig };
+      }
+      const deltaParts: string[] = [];
+      if (!countsUnchanged) {
+        if (availableCount > 0 || availableFiles > 0) {
+          const extras: string[] = [`${availableCount}条`];
+          if (availableFiles > 0) extras.push(`${availableFiles}附件`);
+          if (hasTruncated) extras.push('有截断');
+          deltaParts.push(`新消息: ${extras.join(', ')}`);
+        } else if (hasTruncated) {
+          deltaParts.push('消息有截断');
+        }
+      }
+      if (crossTriggered && externalSig !== (prevState.externalSig ?? '') && preview) {
+        deltaParts.push(`外群更新: ${preview}`);
+      }
+      return {
+        hint: deltaParts.join(' | '),
+        pullUrl: endpoint,
+        availCount: availableCount,
+        availFiles: availableFiles,
+        externalSig,
+      };
     }
-    return baseHint;
+
+    const meta: string[] = [];
+    if (availableCount > 0) meta.push(`${availableCount}条`);
+    if (availableFiles > 0) meta.push(`${availableFiles}附件`);
+    if (hasTruncated) meta.push('有截断');
+    if (!pullOnly && hasOlder && oldestMsgId) meta.push(`before=${this.#refOf(chatId, oldestMsgId)}`);
+    if (availableCount === 0 && !hasOlder && channelHasHistory) meta.push('有历史');
+    const baseHint = meta.length ? `历史: ${endpoint} (${meta.join(', ')})` : `历史: ${endpoint}`;
+    const hint = (crossTriggered && preview) ? `${baseHint} | 外群: ${preview}` : baseHint;
+    return { hint, pullUrl: endpoint, availCount: availableCount, availFiles: availableFiles, externalSig };
   }
 
-  /** 处理 `GET /api/context/chats` 请求（仅限主人自聊主协调者 `owner_all` 句柄），列出可跨群检索的会话摘要。 */
+  /** 生成注入 prompt 的单行按需拉取入口指针；非本机可达、协作者只读或无扩展历史时返回空字符串。 */
+  formatPullHint(chatId: string, opts: PullHintOptions): string {
+    return this.buildPullHintState(chatId, opts).hint;
+  }
+
+  /** 处理 `GET /api/context/chats` 请求（仅限主人自聊主协调者 `owner_all` 句柄），列出脱敏且消除重名歧义的外群摘要。 */
   async handleChatsRequest(url: URL, remoteAddress: string | undefined): Promise<Record<string, unknown>> {
     const auth = this.#authenticate(url, remoteAddress);
     if (auth.scope !== 'owner_all') {
       throw makeHttpError('仅主人自聊主协调者可列出跨群会话', 403);
     }
-    const raw = (this.#opts.listChats?.() ?? [])
+    const sorted = (this.#opts.listChats?.() ?? [])
       .filter((c) => c && c.id && c.id !== auth.chatId && this.#opts.getChatType?.(c.id) !== 'self')
       .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
-      .slice(0, 30)
-      .map((c) => ({
-        chatId: c.id,
-        type: c.type,
-        name: redactAndClip(c.name || c.id, 48),
-        count: c.count,
-        ...(c.fileCount ? { fileCount: c.fileCount } : {}),
-        ...(c.updatedAt ? { updatedTime: formatClock(c.updatedAt) } : {}),
-      }));
+      .slice(0, 30);
+    const labels = this.#buildChatLabelMap(sorted);
+    const raw = sorted.map((c) => ({
+      name: labels.get(c.id) || redactAndClip(c.name || c.id, 48),
+      type: c.type,
+      count: c.count,
+      ...(c.fileCount ? { fileCount: c.fileCount } : {}),
+      ...(c.updatedAt ? { updatedTime: formatClock(c.updatedAt) } : {}),
+    }));
     this.#opts.onTelemetry?.({ chatId: auth.chatId, summary: `mode=chats count=${raw.length}` });
     return {
       ok: true,
@@ -694,17 +695,18 @@ export class ContextPullManager {
     };
   }
 
-  /** 处理 `GET /api/context/history` 请求，返回脱敏后的详情或分页摘要（支持 `excludeBots`、`onlyFiles` 与主人跨群 `chatId=`）。 */
+  /** 处理 `GET /api/context/history` 请求，返回极简摘要或全文，支持短号 `ref`、`&chat=` 按群名检索。 */
   async handleRequest(url: URL, remoteAddress: string | undefined): Promise<Record<string, unknown>> {
     const auth = this.#authenticate(url, remoteAddress);
     const currentBotId = auth.botId;
     const chatId = this.#resolveTargetChatId(auth, url);
     const crossTag = chatId !== auth.chatId ? ` crossChat=${chatId}` : '';
-    const msgId = String(url.searchParams.get('msgId') || '').trim();
-    if (msgId) {
+    const rawMsgRef = String(url.searchParams.get('ref') || url.searchParams.get('msgId') || '').trim();
+    if (rawMsgRef) {
+      const msgId = this.#resolveMsgRef(chatId, rawMsgRef);
       const msg = await this.#opts.resolveMessage(chatId, msgId);
       if (!msg || !this.#canRead(chatId, msg)) {
-        throw makeHttpError(`未找到消息「${msgId}」或无权限读取`, 404);
+        throw makeHttpError(`未找到消息「${rawMsgRef}」或无权限读取`, 404);
       }
       const full = this.#composeFullText(msg);
       const offset = Math.max(0, Number(url.searchParams.get('offset')) || 0);
@@ -713,21 +715,16 @@ export class ContextPullManager {
       const chunk = full.slice(offset, offset + limit);
       const nextOffset = (offset + chunk.length) < full.length ? (offset + chunk.length) : null;
       const attachments = this.#formatAttachmentsMeta(msg);
-      this.#opts.onTelemetry?.({ chatId, summary: `mode=detail msgId=${msgId} chars=${chunk.length}${crossTag}` });
+      this.#opts.onTelemetry?.({ chatId, summary: `mode=detail msgId=${msg.id} chars=${chunk.length}${crossTag}` });
       return {
         ok: true,
         mode: 'detail',
-        chatId,
-        msgId: msg.id,
-        ts: msg.ts,
-        sender: redactAndClip(msg.senderName || msg.senderId || (msg.isSelf ? 'me' : 'member'), 40),
+        ref: this.#refOf(chatId, msg.id),
+        time: formatClock(msg.ts),
+        sender: redactAndClip(msg.senderName || msg.senderId || (msg.isSelf ? '我' : '成员'), 40),
         ...(msg.isBotReply ? { isBotReply: true } : {}),
-        ...(msg.botId ? { botId: msg.botId } : {}),
         text: chunk,
-        totalChars: full.length,
-        offset,
-        hasMore: nextOffset !== null,
-        nextOffset,
+        ...(nextOffset !== null ? { hasMore: true, nextOffset, totalChars: full.length } : {}),
         ...(attachments.length ? { attachments } : {}),
       };
     }
@@ -752,21 +749,21 @@ export class ContextPullManager {
       return {
         ok: true,
         mode: 'search',
-        chatId,
         query,
         ...(excludeBots ? { excludeBots: true } : {}),
         ...(onlyFiles ? { onlyFiles: true } : {}),
-        messages: readable.map((m) => this.#summarize(m, currentBotId)),
+        messages: readable.map((m) => this.#summarize(chatId, m, currentBotId)),
       };
     }
 
-    const before = String(url.searchParams.get('before') || '').trim() || null;
+    const rawBefore = String(url.searchParams.get('before') || '').trim();
+    const before = rawBefore ? this.#resolveMsgRef(chatId, rawBefore) : null;
     const fetchLimit = (excludeBots || onlyFiles) ? Math.min(120, Math.max((limit + 1) * 6, 80)) : (limit + 1);
     const rawHist = await this.#opts.getHistory(chatId, { limit: fetchLimit, before });
     const readable = rawHist.filter((m) => this.#canRead(chatId, m) && matchesFilter(m));
     const hasMore = readable.length > limit;
     const page = hasMore ? readable.slice(-limit) : readable;
-    const nextBefore = hasMore && page.length ? page[0].id : null;
+    const nextBefore = hasMore && page.length ? this.#refOf(chatId, page[0].id) : null;
     this.#opts.onTelemetry?.({
       chatId,
       summary: `mode=history count=${page.length} hasMore=${hasMore}${excludeBots ? ' excludeBots=1' : ''}${onlyFiles ? ' onlyFiles=1' : ''}${crossTag}`,
@@ -774,16 +771,15 @@ export class ContextPullManager {
     return {
       ok: true,
       mode: 'history',
-      chatId,
       ...(excludeBots ? { excludeBots: true } : {}),
       ...(onlyFiles ? { onlyFiles: true } : {}),
-      messages: page.map((m) => this.#summarize(m, currentBotId)),
+      messages: page.map((m) => this.#summarize(chatId, m, currentBotId)),
       hasMore,
-      nextBefore,
+      ...(nextBefore ? { nextBefore } : {}),
     };
   }
 
-  /** 处理 `GET /api/context/attachment` 请求，按需下载并缓存消息/合并转发内附件，返回本地路径与文本预览。 */
+  /** 处理 `GET /api/context/attachment` 请求，支持 `file=`/`ref=` 自动反查，按需下载并自动缩放压缩大图。 */
   async handleAttachmentRequest(
     url: URL,
     remoteAddress: string | undefined,
@@ -792,27 +788,54 @@ export class ContextPullManager {
     const auth = this.#authenticate(url, remoteAddress);
     const chatId = this.#resolveTargetChatId(auth, url);
     const crossTag = chatId !== auth.chatId ? ` crossChat=${chatId}` : '';
-    const msgId = String(url.searchParams.get('msgId') || '').trim();
-    if (!msgId) throw makeHttpError('缺少 msgId 参数', 400);
-
-    const msg = await this.#opts.resolveMessage(chatId, msgId);
-    if (!msg || !this.#canRead(chatId, msg)) {
-      throw makeHttpError(`未找到消息「${msgId}」或无权限读取`, 404);
-    }
-    const allAtts = collectAllMsgAttachments(msg);
-    if (!allAtts.length) {
-      throw makeHttpError(`消息「${msgId}」不包含附件`, 404);
+    const rawMsgRef = String(url.searchParams.get('ref') || url.searchParams.get('msgId') || '').trim();
+    const rawFile = String(url.searchParams.get('file') || url.searchParams.get('attId') || '').trim();
+    if (!rawMsgRef && !rawFile) {
+      throw makeHttpError('缺少 file 或 ref/msgId 参数', 400);
     }
 
-    const attId = String(url.searchParams.get('attId') || '').trim();
+    const matchAttachment = (allAtts: InboundAttachment[], spec: string): InboundAttachment | undefined => {
+      const low = spec.toLowerCase();
+      const baseLow = path.posix.basename(low.replace(/\\/g, '/'));
+      return allAtts.find((a) => a.id === spec || a.name === spec)
+        ?? allAtts.find((a) => a.name.toLowerCase() === low || path.posix.basename(a.name.toLowerCase().replace(/\\/g, '/')) === baseLow);
+    };
+
+    let msg: ChatContextMessage | null = null;
     let att: InboundAttachment | undefined;
-    if (attId) {
-      att = allAtts.find((a) => a.id === attId || a.name === attId);
-      if (!att) throw makeHttpError(`未找到附件「${attId}」`, 404);
-    } else if (allAtts.length === 1) {
-      att = allAtts[0];
+    if (rawMsgRef) {
+      const msgId = this.#resolveMsgRef(chatId, rawMsgRef);
+      msg = await this.#opts.resolveMessage(chatId, msgId);
+      if (!msg || !this.#canRead(chatId, msg)) {
+        throw makeHttpError(`未找到消息「${rawMsgRef}」或无权限读取`, 404);
+      }
+      const allAtts = collectAllMsgAttachments(msg);
+      if (!allAtts.length) {
+        throw makeHttpError(`消息「${rawMsgRef}」不包含附件`, 404);
+      }
+      if (rawFile) {
+        att = matchAttachment(allAtts, rawFile);
+        if (!att) throw makeHttpError(`未找到附件「${rawFile}」`, 404);
+      } else if (allAtts.length === 1) {
+        att = allAtts[0];
+      } else {
+        throw makeHttpError('该消息包含多个附件，请指定 file 或 attId 参数', 400);
+      }
     } else {
-      throw makeHttpError('该消息包含多个附件，请指定 attId 参数', 400);
+      const hist = await this.#opts.getHistory(chatId, { limit: 60 });
+      for (let i = hist.length - 1; i >= 0; i -= 1) {
+        const candidate = hist[i];
+        if (!candidate || !this.#canRead(chatId, candidate)) continue;
+        const hit = matchAttachment(collectAllMsgAttachments(candidate), rawFile);
+        if (hit) {
+          msg = candidate;
+          att = hit;
+          break;
+        }
+      }
+      if (!msg || !att) {
+        throw makeHttpError(`未找到附件「${rawFile}」`, 404);
+      }
     }
 
     if (!this.#opts.downloadAttachment) {
@@ -844,14 +867,59 @@ export class ContextPullManager {
     const result: Record<string, unknown> = {
       ok: true,
       mode: 'attachment',
-      msgId: msg.id,
-      attId: att.id,
+      ref: this.#refOf(chatId, msg.id),
       name: att.name,
       size,
       mime,
       localPath: dl.localPath,
       ...(att.transcript ? { transcript: redactSecrets(att.transcript) } : {}),
     };
+
+    if (isImageAttachment({ name: att.name, mime }) && size <= 30 * 1024 * 1024) {
+      const buf = fs.readFileSync(dl.localPath);
+      const dims = probeImageDimensions(buf);
+      if (dims) {
+        result.width = dims.width;
+        result.height = dims.height;
+      }
+      const effImages: ImagesConfig = {
+        compress: true,
+        maxDimension: 1600,
+        maxInline: 2,
+        maxPerTurn: 8,
+        maxInlineBytes: 1_500_000,
+        maxInlinePixels: 2_500_000,
+        ...this.#opts.images,
+      };
+      const plan = computeResizePlan({ width: dims?.width, height: dims?.height, size, config: effImages });
+      const noCompress = url.searchParams.get('noCompress') === '1';
+      if (plan.shouldCompress && !noCompress) {
+        const comp = await (this.#opts.compressImage ?? compressImageFile)(dl.localPath, {
+          outputPath: `${dl.localPath}.opt.jpg`,
+          maxDim: plan.targetMaxDim,
+        }).catch(() => null);
+        if (comp) {
+          result.localPath = comp.outputPath;
+          result.originalLocalPath = dl.localPath;
+          result.compressed = true;
+          result.originalSize = size;
+          if (dims) {
+            result.originalWidth = dims.width;
+            result.originalHeight = dims.height;
+          }
+          result.size = comp.size;
+          result.mime = comp.mime;
+          if (comp.width && comp.height) {
+            result.width = comp.width;
+            result.height = comp.height;
+          }
+          result.hint = '已本地缩放压缩以节省视觉上下文，优先读取 localPath；如需未压缩原图请用 originalLocalPath 或 ?raw=1';
+        }
+      }
+      if (!result.compressed && (plan.oversizeBytes || plan.oversizePixels)) {
+        result.sizeWarning = '超高分辨率或超长图片，直接读取原图会消耗大量视觉上下文，建议按需裁剪后读取';
+      }
+    }
 
     if (isTextLikeAttachment(att.name, mime) && size <= 512 * 1024) {
       const buf = fs.readFileSync(dl.localPath);

@@ -258,7 +258,7 @@ const INTERNAL_OPS_LEAK_PATTERNS: Array<{ reason: string; re: RegExp }> = [
   },
   {
     reason: 'internal_endpoint',
-    re: /(?:context_pull:\s*https?:\/\/127\.0\.0\.1|https?:\/\/(?:127\.0\.0\.1|localhost):\d+\/api\/context\/(?:history|attachment|chats)|omb_sess_[A-Za-z0-9_-]{8,})/i,
+    re: /(?:(?:context_pull|历史|取图):\s*https?:\/\/127\.0\.0\.1|https?:\/\/(?:127\.0\.0\.1|localhost):\d+\/api\/context\/(?:history|attachment|chats)|omb_sess_[A-Za-z0-9_-]{8,})/i,
   },
 ];
 

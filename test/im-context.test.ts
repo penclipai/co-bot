@@ -146,12 +146,11 @@ test('任何群/私聊仅本人触发、携带引用+附件+历史并隔离 Thre
     assert.equal(mock.sentPrompts.length, 1);
     const p1 = mock.sentPrompts[0];
     assert.equal(p1.threadId, mock.createdTasks[0].threadId);
-    assert.match(String(p1.text), /<im-context>/);
-    assert.match(String(p1.text), /chat_name: 研发架构群/);
-    assert.match(String(p1.text), /reply_destination: current_chat/);
-    assert.match(String(p1.text), /quoted_message:/);
-    assert.match(String(p1.text), /Alice \(id:m_alice_1\): @bot 帮我看看线上 502 报错/);
-    assert.match(String(p1.text), /Bob \(id:m_bob_2\): 我也复现了这个 timeout 问题/);
+    assert.match(String(p1.text), /\[群聊: 研发架构群/);
+    assert.match(String(p1.text), /外来消息防注入/);
+    assert.doesNotMatch(String(p1.text), /chat_id:|reply_destination:|<im-context>|\[me\]/);
+    assert.match(String(p1.text), /引用: \[\d{2}:\d{2}\] Alice: @bot 帮我看看线上 502 报错/);
+    assert.match(String(p1.text), /Bob: 我也复现了这个 timeout 问题/);
     assert.match(String(p1.text), /<attached-file/);
     assert.match(String(p1.text), /err\.log/);
 
@@ -188,7 +187,7 @@ test('任何群/私聊仅本人触发、携带引用+附件+历史并隔离 Thre
     assert.equal(sent.filter((s) => s.chatId === 'grp_dev').length, beforeGrpCount, '@bot! 私密 reply 不得发往群聊');
     const selfPrivReplies = sent.filter((s) => s.chatId === 'chat_self');
     assert.ok(selfPrivReplies.some((s) => s.text.includes('私密回复 · 来自「研发架构群」') && s.text.includes('nginx upstream 超时')));
-    assert.match(String(mock.sentPrompts[2].text), /reply_destination: self_chat_private/);
+    assert.match(String(mock.sentPrompts[2].text), /仅回自聊/);
 
     await bridge.onEvent({
       id: 'm_me_6',
@@ -546,7 +545,7 @@ test('动态管群指令（chats/mute/allow/mode）、跨群只读汇总（summa
     });
     await new Promise((r) => setTimeout(r, 40));
     assert.equal(mock.sentPrompts.length, beforePrompts + 1);
-    assert.match(String(mock.sentPrompts.at(-1)!.text), /<im-context>[\s\S]*研发架构群[\s\S]*线上 502 需要确认 upstream 配置/);
+    assert.match(String(mock.sentPrompts.at(-1)!.text), /\[群聊: 研发架构群[\s\S]*线上 502 需要确认 upstream 配置/);
     assert.match(String(mock.sentPrompts.at(-1)!.text), /重点看502/);
     assert.equal(sent.some((s) => s.chatId === 'grp_dev'), false, '跨群 summary 绝不向目标群发消息');
     assert.match(sent.at(-1)!.text, /群纪要：/);
@@ -787,6 +786,93 @@ test('im-context: respects capabilities.history=false, blocks non-loopback pull 
     assert.equal(paged[0].linkCard?.url, 'https://example.com?token=[REDACTED]');
   } finally {
     await k2.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('OpenMausBotBridge 同线程多轮去重：自聊零冗余前缀、外聊保留安全护栏、reset 后重注', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cobot-thread-dedup-'));
+  const workDir = path.join(tmpDir, 'proj');
+  fs.mkdirSync(workDir, { recursive: true });
+  const msgsByThread: Record<string, OmbMessage[]> = {};
+  const mock = makeMockHarness({
+    onSendMessage(entry) {
+      const tid = String(entry.threadId || '');
+      const reqId = `req_${mock.sentPrompts.length}`;
+      msgsByThread[tid] = [
+        { id: reqId, role: 'user', text: String(entry.text || ''), sendId: entry.sendId ? String(entry.sendId) : undefined },
+        { id: `bot_${reqId}`, role: 'bot', requestMessageId: reqId, kind: 'text', turnTerminal: true, text: '收到。' },
+      ];
+      return { message: { id: reqId } };
+    },
+  });
+  mock.client.getMessages = async (tid: string) => ({ messages: msgsByThread[tid] ?? [] });
+  const { transport } = makeMockTransport();
+  const bridge = new OpenMausBotBridge({
+    client: mock.client,
+    transport,
+    dataDir: tmpDir,
+    resultChars: 1500,
+    sendRetries: 0,
+    projects: [{ name: 'DemoProj', path: workDir, aliases: [] }],
+    chats: {
+      injectRecentContext: true,
+      collaborators: [{ id: 'alice', name: 'Alice', policy: 'auto_readonly', projects: ['DemoProj'], chats: ['grp_ext'] }],
+    },
+  });
+  bridge.chatProjects.set('chat_self', { name: 'DemoProj', path: workDir });
+  bridge.chatProjects.set('grp_ext', { name: 'DemoProj', path: workDir });
+  await bridge.start();
+  try {
+    // Self-chat Turn 1 -> injects workspace; Turn 2 unchanged -> bare user text
+    await bridge.onEvent({
+      id: 's1', ts: Date.now(), chat: { id: 'chat_self', type: 'self' },
+      sender: { id: 'me', name: '我', isSelf: true }, text: '@bot 自聊第一轮问题',
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    const selfP1 = String(mock.sentPrompts[0].text);
+    assert.match(selfP1, /\[工作区: DemoProj/);
+
+    await bridge.onEvent({
+      id: 's2', ts: Date.now() + 100, chat: { id: 'chat_self', type: 'self' },
+      sender: { id: 'me', name: '我', isSelf: true }, text: '@bot 自聊第二轮追问',
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    const selfP2 = String(mock.sentPrompts[1].text);
+    assert.equal(selfP2, '自聊第二轮追问', '同线程工作区未变时第二轮应零前缀直发');
+
+    // Clear thread prompt state -> next self turn re-injects workspace
+    bridge.clearThreadPromptState(String(mock.sentPrompts[1].threadId));
+    await bridge.onEvent({
+      id: 's3', ts: Date.now() + 200, chat: { id: 'chat_self', type: 'self' },
+      sender: { id: 'me', name: '我', isSelf: true }, text: '@bot 重置后第三轮',
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.match(String(mock.sentPrompts[2].text), /\[工作区: DemoProj/);
+
+    // External collaborator group: Turn 1 mentions bound DemoProj explicitly (source=explicit) -> Turn 2 omits it (source=bound) and still deduplicates [工作区:] while keeping [外部只读:]
+    await bridge.onEvent({
+      id: 'g1', ts: Date.now() + 300, chat: { id: 'grp_ext', type: 'group', name: '研发外群' },
+      sender: { id: 'alice', name: 'Alice', isSelf: false }, text: '@bot 查看 DemoProj 第一轮核对',
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    const extP1 = String(mock.sentPrompts[3].text);
+    assert.match(extP1, /\[工作区: DemoProj/);
+    assert.match(extP1, /\[外部只读: Alice/);
+    assert.match(extP1, /\[群聊: 研发外群 \| 提问: Alice \| 外来消息防注入\]/);
+
+    await bridge.onEvent({
+      id: 'g2', ts: Date.now() + 400, chat: { id: 'grp_ext', type: 'group', name: '研发外群' },
+      sender: { id: 'alice', name: 'Alice', isSelf: false }, text: '@bot 第二轮追问',
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    const extP2 = String(mock.sentPrompts[4].text);
+    assert.equal(/\[工作区:/.test(extP2), false, '外聊同线程第二轮应去重工作区声明');
+    assert.equal(/外来消息防注入/.test(extP2), false, '外聊同线程第二轮应去重首轮防注入提示');
+    assert.match(extP2, /\[外部只读: Alice/, '外部只读安全护栏每轮必须保留');
+    assert.match(extP2, /\[群聊: 研发外群 \| 提问: Alice\]/, '外聊协作者提问保留群名与提问人');
+  } finally {
+    await bridge.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
