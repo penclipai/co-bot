@@ -115,7 +115,7 @@ interface ForwardedBundle {
 }
 ```
 
-- 提示词装配策略：单条消息超截断阈值（近期默认 280 字，逐条转发默认保底 500 字，引用默认 800 字）或合并转发超过 4 条 / 360 字时，Prompt 仅注入**脱敏摘要 + `msgId=<id>` 锚点**；完整原文与嵌套记录由 Bot 按需请求本机 `/api/context/history?grant=...&msgId=<id>` 读取。
+- 提示词装配策略：单条消息超截断阈值（近期默认 280 字，逐条转发默认保底 500 字，引用默认 800 字）或合并转发超过 4 条 / 360 字时，Prompt 仅注入**脱敏摘要（去掉内部 ID 噪声）**；完整原文、嵌套记录与延后附件由 Bot 按需请求本机 `/api/context/history?grant=...&ref=<N>`（兼容 `&msgId=<id>`）或 `/api/context/attachment?grant=...&file=<文件名>` 读取。
 
 ### 3.4 附件与语音转写（`InboundAttachment`）
 
@@ -170,9 +170,9 @@ interface InboundAttachment {
 
 当插件投递转发或长上下文消息后，`co-bot` 仅在 **Web 监听于本机回环地址且 OpenMausBot URL 同为本机回环** 时向主人/内部回流提示暴露以下 3 个只读拉取端点（若后端为非回环远端 OpenMausBot，外部会话自动回退为注入最近最多 6 条上下文）：
 
-- `GET /api/context/history?grant=<g>&msgId=<id>&offset=0&limit=4000`：分片读取超长正文或合并转发完整对话（默认分片 4000 字，上限 12000 字）；
-- `GET /api/context/history?grant=<g>&before=<最早msgId>&limit=20&excludeBots=1&onlyFiles=1&q=<关键词>`：向前翻看更早群历史（合并本地缓存与插件 `getHistory`，自动过滤已撤回消息），支持过滤 Bot 消息、只看文件或按关键词检索；
-- `GET /api/context/chats?grant=<g>` 与 `GET /api/context/attachment?grant=<g>&msgId=<id>&attId=<aid>`：供自聊主控 Bot 列出外部活跃会话列表，并按需下载附件缓存至 `data/in/pull/`。
+- `GET /api/context/history?grant=<g>&ref=<N>&offset=0&limit=4000`：按短编号 `ref`（或兼容参数 `&msgId=<id>`）分片读取超长正文或合并转发完整对话（默认分片 4000 字，上限 12000 字）；跨会话拉取支持 `&chat=<群名>`（重名群自动按 `#1`/`#2` 消歧，兼容 `&chatId=`）；
+- `GET /api/context/history?grant=<g>&before=<短编号|msgId>&limit=20&excludeBots=1&onlyFiles=1&q=<关键词>`：向前翻看更早群历史（合并本地缓存与插件 `getHistory`，自动过滤已撤回消息），支持过滤 Bot 消息、只看文件或按关键词检索；
+- `GET /api/context/chats?grant=<g>` 与 `GET /api/context/attachment?grant=<g>&chat=<群名>&file=<文件名>`：供自聊主控 Bot 列出外部活跃会话列表（返回展示名与计数，省略原始 `chatId`），并支持仅凭文件名反查历史附件缓存至 `data/in/pull/`（兼容 `&ref=`/`&msgId=`/`&attId=`；大图默认自动压缩为 `.opt.jpg`，传 `&raw=1` 取原图）。
 - 安全与持久化约束：强制检验回环来源（非 `127.0.0.1`/`::1` 返回 `403`）、会话作用域句柄 `grant`（持久化在 `data/pull-grants.json`，重启后在途恢复轮次仍有效；无效 `403`、缺失 `401`、限流 15 次/分 `429`）、全文/摘要强制走 `scanAndRedactOutbound` 脱敏、自聊 `#`/`备忘` 私人笔记对 API 完全不可见（返回 `404` / 零检索命中）。
 
 ---

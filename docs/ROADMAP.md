@@ -50,7 +50,7 @@ flowchart TB
 | `v0.6` | 共享上下文与外部协作者 | `sharedContextDir` 非阻塞 `git pull --ff-only` 目录指针；2 档外部白名单只读护栏（`confirm_in_self` / `auto_readonly`） |
 | `v0.7` | C2C 互通、动态上下文与插件扩展 | `[cobot:req]`/`[cobot:res]` 2 态委托；`plugins/` 扩展；统一转发摘要+`/api/context/history` 按需翻页、`@同事` 追问确认与一次性私密回流；[IM 接入协议规范](./IM_PROTOCOL.md) 与单文件千行约束 |
 | `v0.7.1` | 协调者完备性闭环与安全加固 | `#N` 统一收件箱与裸回复碰撞保护、完整重启持久化（含 `pull-grants.json` 与卡片启动对账）、`@bot quiet`、外群截图精确可达与自聊跨群索引、`passiveMentionAlert`、`collaboratorBot` fail-closed、C2C `res` 来源校验、全链路 `recall` 擦除（详见 [FORMAL_COMPLETENESS.md](./FORMAL_COMPLETENESS.md)） |
-| `v0.7.1+` | 生产级高可用状态机与富文本长报告 | 在途 SSE 突发状态/已投递媒体/排队与插队记录持久化（`activeBursts`、`deliveredMedia`、`queuedByThread`、`steeredReqIds`）、启动 `sseReady` 屏障、关停即时落盘与出站 FIFO 串行化；`selfChatId` 未学习 fail-closed 与跨群解绑隔离；`@同事` 追问来源与 `<external-followup-reply untrusted="true">` + `STRICT_READONLY` 沙箱；`longReplyFormat: "auto"` 零脚本 `.html` 报告与防截断拆表/先脱敏后落盘；内置 `verify-cobot` 与 `formal-verify-cobot` 技能 |
+| `v0.7.1+` | 生产级高可用状态机与富文本长报告 | 在途 SSE 突发状态/已投递媒体/排队与插队记录持久化（`activeBursts`、`deliveredMedia`、`queuedByThread`、`steeredReqIds`）、启动 `sseReady` 屏障、关停即时落盘与出站 FIFO 串行化；`selfChatId` 未学习 fail-closed 与跨群解绑隔离；`@同事` 追问来源与 `<external-followup-reply untrusted="true">` + `STRICT_READONLY` 沙箱；`longReplyFormat: "auto"` 零脚本 `.html` 报告与防截断拆表/先脱敏后落盘；零依赖多图保护（`image-guard.ts`：SHA-256 去重、跨平台缩放压缩、可读性保护、预算门控与按需取图压缩）；极简上下文与网关自动补全（纯展示姓名、`&chat=<群名>` 重名消歧、`&ref=<N>`、`&file=<文件名>` 反查与同线程多轮去重）；内置 `verify-cobot` 与 `formal-verify-cobot` 技能 |
 
 ### 下一阶段方向（`v0.8+`，按真机与团队实测反馈推进）
 
