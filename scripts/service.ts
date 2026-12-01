@@ -104,8 +104,8 @@ export function buildServiceSpec(
       'Type=simple',
       `WorkingDirectory=${systemdValue(appRoot)}`,
       `ExecStart=${execStart}`,
-      'Restart=on-failure',
-      'RestartSec=5',
+      'Restart=always',
+      'RestartSec=3',
       `StandardOutput=append:${systemdValue(logFile)}`,
       `StandardError=append:${systemdValue(errFile)}`,
       '',
@@ -152,10 +152,9 @@ export function buildServiceSpec(
       '  <key>RunAtLoad</key>',
       '  <true/>',
       '  <key>KeepAlive</key>',
-      '  <dict>',
-      '    <key>SuccessfulExit</key>',
-      '    <false/>',
-      '  </dict>',
+      '  <true/>',
+      '  <key>ThrottleInterval</key>',
+      '  <integer>3</integer>',
       '  <key>StandardOutPath</key>',
       `  <string>${xmlEscape(logFile)}</string>`,
       '  <key>StandardErrorPath</key>',
@@ -199,9 +198,13 @@ export function buildServiceSpec(
       serviceName: 'co-bot.vbs',
       filePath,
       content,
-      installCommands: [],
-      uninstallCommands: [],
-      note: '已写入用户登录启动项（静默后台运行，可用 npm run status / restart / stop 管理）。',
+      installCommands: [
+        ['schtasks', ['/Create', '/TN', 'co-bot-watchdog', '/TR', `wscript.exe "${filePath}"`, '/SC', 'MINUTE', '/MO', '1', '/F']],
+      ],
+      uninstallCommands: [
+        ['schtasks', ['/Delete', '/TN', 'co-bot-watchdog', '/F']],
+      ],
+      note: '已写入用户登录启动项并配置每分钟 Task Scheduler 保活巡检（内部由看门狗守护，可用 npm run status / restart、npm run stop -- --permanent 或 uninstall-service 管理）。',
     };
   }
 
@@ -210,12 +213,12 @@ export function buildServiceSpec(
 
 function runServiceCommands(
   commands: Array<[string, string[]]>,
-  { ignoreErrors = false, strictLast = false }: { ignoreErrors?: boolean; strictLast?: boolean } = {},
+  { ignoreErrors = false, strictLast = false, runCmd = spawnSync }: { ignoreErrors?: boolean; strictLast?: boolean; runCmd?: typeof spawnSync } = {},
 ): void {
   for (let i = 0; i < commands.length; i++) {
     const [cmd, args] = commands[i];
     const isLast = i === commands.length - 1;
-    const res = spawnSync(cmd, args, { encoding: 'utf8', timeout: 10_000 });
+    const res = runCmd(cmd, args, { encoding: 'utf8', timeout: 10_000, windowsHide: true });
     const allowFail = ignoreErrors || (strictLast && !isLast);
     if (!allowFail && (res.error || res.status !== 0)) {
       const detail = (res.stderr || res.stdout || res.error?.message || `exit ${res.status}`).trim();
@@ -227,11 +230,12 @@ function runServiceCommands(
 export interface ServiceMutationOpts extends BuildServiceSpecOptions {
   dry?: boolean;
   log?: (...args: unknown[]) => void;
+  runCmd?: typeof spawnSync;
 }
 
 /** 安装并启用当前平台的开机自启服务；dry=true 时仅预览不改写系统状态。 */
 export function installService(cfg: Pick<AppConfig, 'dataDir'>, opts: ServiceMutationOpts = {}): { dry: boolean; installed: boolean; spec: ServiceSpec } {
-  const { dry = false, log = console.log, ...specOpts } = opts;
+  const { dry = false, log = console.log, runCmd = spawnSync, ...specOpts } = opts;
   const spec = buildServiceSpec(cfg, specOpts);
 
   if (dry) {
@@ -247,7 +251,7 @@ export function installService(cfg: Pick<AppConfig, 'dataDir'>, opts: ServiceMut
   fs.mkdirSync(path.dirname(spec.filePath), { recursive: true });
   fs.mkdirSync(cfg.dataDir, { recursive: true });
   fs.writeFileSync(spec.filePath, spec.content, 'utf8');
-  runServiceCommands(spec.installCommands, { strictLast: spec.kind === 'launchd' });
+  runServiceCommands(spec.installCommands, { strictLast: spec.kind === 'launchd', runCmd });
   log(`✓ 已安装并启用自启服务（${spec.kind}）：${spec.filePath}`);
   if (spec.note) log(`ℹ ${spec.note}`);
   return { dry: false, installed: true, spec };
@@ -255,7 +259,7 @@ export function installService(cfg: Pick<AppConfig, 'dataDir'>, opts: ServiceMut
 
 /** 卸载当前平台的开机自启服务；dry=true 时仅预览不改写系统状态。 */
 export function uninstallService(cfg: Pick<AppConfig, 'dataDir'>, opts: ServiceMutationOpts = {}): { dry: boolean; removed: boolean; spec: ServiceSpec } {
-  const { dry = false, log = console.log, ...specOpts } = opts;
+  const { dry = false, log = console.log, runCmd = spawnSync, ...specOpts } = opts;
   const spec = buildServiceSpec(cfg, specOpts);
 
   if (dry) {
@@ -266,7 +270,7 @@ export function uninstallService(cfg: Pick<AppConfig, 'dataDir'>, opts: ServiceM
     return { dry: true, removed: false, spec };
   }
 
-  runServiceCommands(spec.uninstallCommands, { ignoreErrors: true });
+  runServiceCommands(spec.uninstallCommands, { ignoreErrors: true, runCmd });
   const existed = fs.existsSync(spec.filePath);
   fs.rmSync(spec.filePath, { force: true });
   log(existed ? `⏹ 已卸载自启服务：${spec.filePath}` : `ℹ 未发现已安装的自启服务文件（${spec.filePath}）`);

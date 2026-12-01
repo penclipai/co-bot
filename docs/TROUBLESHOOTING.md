@@ -43,4 +43,5 @@
 
 1. **独立配置、端口与数据目录**：每人使用独立配置文件通过 `node src/index.ts --config <path>` 启动，并各自隔离 `web.port` 与 `dataDir`（防止状态与临时附件混用）。
 2. **独立 OpenMausBot 实例与鉴权隔离**：各自绑定不同的 `openmausbot.url`（如 `:8799` 与 `:8809`）和认证 `OMB_TOKEN`，确保个人 Memory 与会话历史彻底物理隔离。
-3. **未来独立 Bot 账号切换**：若目标 IM 开放独立机器人号，只需更新通道插件凭据并将 `chats.externalBotPrefix` 设为 `""`，安全门禁、白名单与 C2C 委托协议无需改动。
+3. **7×24 无条件保活**：通过 `npm run daemon` 启动后默认由看门狗（`scripts/watchdog.ts`）守护并定时探活 `/api/status`，即使外部误触或发消息让 Bot 执行了 `npm run stop` 也会在约 2 秒内自动拉起（配合 `npm run daemon -- install-service` 实现开机与 OS 级每分钟巡检兜底；仅本机显式执行 `npm run stop -- --permanent` 才会彻底停机）。
+4. **未来独立 Bot 账号切换**：若目标 IM 开放独立机器人号，只需更新通道插件凭据并将 `chats.externalBotPrefix` 设为 `""`，安全门禁、白名单与 C2C 委托协议无需改动。

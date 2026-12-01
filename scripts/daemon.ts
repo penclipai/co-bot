@@ -24,13 +24,27 @@ import {
 import { installService, uninstallService } from './service.ts';
 
 const ACTIONS = new Set(['start', 'stop', 'restart', 'status', 'logs', 'install-service', 'uninstall-service']);
-const VALUE_FLAGS = new Set(['--config', '--port', '--omb', '--omb-token', '--channel']);
+const VALUE_FLAGS = new Set([
+  '--config',
+  '--port',
+  '--omb',
+  '--omb-token',
+  '--channel',
+  '--restart-delay-ms',
+  '--check-interval-ms',
+  '--startup-grace-ms',
+  '--hang-threshold',
+  '--disconnect-threshold',
+  '--stable-ms',
+]);
 
 function parseArgs(argv: string[]) {
   let action = '';
   let help = false;
   let all = false;
   let dry = false;
+  let permanent = false;
+  let noWatchdog = false;
   const extraArgs: string[] = [];
 
   for (let i = 0; i < argv.length; i++) {
@@ -38,6 +52,8 @@ function parseArgs(argv: string[]) {
     if (a === '--help' || a === '-h') { help = true; continue; }
     if (a === '--all') { all = true; continue; }
     if (a === '--dry' || a === '--dry-run') { dry = true; continue; }
+    if (a === '--permanent' || a === '--force') { permanent = true; continue; }
+    if (a === '--no-watchdog') { noWatchdog = true; continue; }
     if (VALUE_FLAGS.has(a) && argv[i + 1] !== undefined) {
       let val = argv[++i];
       if (a === '--config' || (a === '--channel' && isPathLikeSpecifier(val))) {
@@ -58,32 +74,62 @@ function parseArgs(argv: string[]) {
     extraArgs.push(a);
   }
 
-  return { action: action || 'start', help, all, dry, extraArgs };
+  return { action: action || 'start', help, all, dry, permanent, noWatchdog, extraArgs };
 }
 
 function usage(): void {
   console.log([
     '用法：node scripts/daemon.ts <start|stop|restart|status|logs|install-service|uninstall-service> [参数]',
-    '  npm run daemon               # 启动后台常驻（自动按需拉起本机 OpenMausBot CLI + co-bot）',
-    '  npm run restart              # 平滑重启 co-bot 后台进程',
-    '  npm run stop [-- --all]      # 停止 co-bot（加 --all 一并停止托管的 OpenMausBot CLI）',
-    '  npm run status               # 查看运行状态与连通情况',
-    '  npm run daemon -- install-service        # 安装开机自启服务（支持 --dry 仅预览）',
-    '  npm run daemon -- uninstall-service      # 卸载开机自启服务（支持 --dry 仅预览）',
-    '可选参数：--config <path> --port <port> --omb <url> --channel <sim|./im-plugin.ts> --dry',
+    '  npm run daemon                          # 启动看门狗守护后台（崩溃/假死/npm run stop 后自动拉起恢复）',
+    '  npm run daemon -- start --no-watchdog   # 无看门狗单进程启动（仅调试用）',
+    '  npm run restart                         # 平滑重启 co-bot（由看门狗安全重建）',
+    '  npm run stop [-- --all]                 # 仅停止主进程（看门狗将在 ~2s 内自动恢复，加 --all 含 OpenMausBot）',
+    '  npm run stop -- --permanent [--all]     # 彻底永久停机（先停看门狗再停主进程）',
+    '  npm run status                          # 查看看门狗、co-bot 与通道连通状态',
+    '  npm run daemon -- install-service       # 安装 OS 无条件保活开机自启服务（支持 --dry 仅预览）',
+    '  npm run daemon -- uninstall-service     # 卸载 OS 开机自启服务（支持 --dry 仅预览）',
+    '可选参数：--config <path> --port <port> --omb <url> --channel <sim|./im-plugin.ts> --dry --permanent --no-watchdog',
   ].join('\n'));
 }
 
 async function startDaemon(
   cfg: AppConfig,
-  { pidFile, logFile, errFile, extraArgs }: { pidFile: string; logFile: string; errFile: string; extraArgs: string[] },
+  {
+    pidFile,
+    logFile,
+    errFile,
+    watchdogPidFile,
+    watchdogLogFile,
+    watchdogErrFile,
+    noWatchdog = false,
+    extraArgs,
+  }: {
+    pidFile: string;
+    logFile: string;
+    errFile: string;
+    watchdogPidFile: string;
+    watchdogLogFile: string;
+    watchdogErrFile: string;
+    noWatchdog?: boolean;
+    extraArgs: string[];
+  },
 ): Promise<void> {
-  const oldPid = readPidFile(pidFile);
-  if (oldPid && isPidAlive(oldPid)) {
-    console.log(`ℹ co-bot 已在运行（PID ${oldPid}）`);
-    return;
+  if (!noWatchdog) {
+    const oldWatchdogPid = readPidFile(watchdogPidFile);
+    if (oldWatchdogPid && isPidAlive(oldWatchdogPid)) {
+      const cPid = readPidFile(pidFile);
+      console.log(`ℹ co-bot 看门狗已在运行（watchdog PID ${oldWatchdogPid}${cPid && isPidAlive(cPid) ? `，co-bot PID ${cPid}` : ''}）`);
+      return;
+    }
+    fs.rmSync(watchdogPidFile, { force: true });
+  } else {
+    const oldPid = readPidFile(pidFile);
+    if (oldPid && isPidAlive(oldPid)) {
+      console.log(`ℹ co-bot 已在运行（PID ${oldPid}）`);
+      return;
+    }
+    fs.rmSync(pidFile, { force: true });
   }
-  fs.rmSync(pidFile, { force: true });
 
   if (cfg.openmausbot.autoStart !== false && isLoopbackUrl(cfg.openmausbot.url)) {
     try {
@@ -94,7 +140,33 @@ async function startDaemon(
   }
 
   const probeHost = probeHostOf(cfg.web.host);
-  const healthUrl = `http://${probeHost}:${cfg.web.port}/api/health`;
+  const baseUrl = `http://${probeHost}:${cfg.web.port}`;
+  const healthUrl = `${baseUrl}/api/health`;
+  const chan = resolveChannelSpec(cfg);
+  const endpointHint = chan.name === 'sim'
+    ? `自聊模拟 ${baseUrl}/sim（诊断台 ${baseUrl}/debug）`
+    : `本地诊断台 ${baseUrl}/debug`;
+
+  if (!noWatchdog) {
+    const { pid: wPid } = await spawnManagedProcess({
+      name: 'co-bot 看门狗',
+      cmd: process.execPath,
+      args: ['--no-deprecation', path.join(APP_ROOT, 'scripts', 'watchdog.ts'), ...extraArgs],
+      cwd: APP_ROOT,
+      pidFile: watchdogPidFile,
+      logFile: watchdogLogFile,
+      errFile: watchdogErrFile,
+      healthUrl,
+      timeoutMs: 12_000,
+      pollIntervalMs: 120,
+    });
+    const outTail = tailLogLines(logFile, 8);
+    if (outTail) console.log(outTail);
+    const cobotPid = readPidFile(pidFile);
+    console.log(`✓ co-bot 已启动（PID ${cobotPid || '?'}，🛡️ 看门狗 PID ${wPid} 守护中，${endpointHint}）`);
+    return;
+  }
+
   const { pid } = await spawnManagedProcess({
     name: 'co-bot',
     cmd: process.execPath,
@@ -110,11 +182,6 @@ async function startDaemon(
 
   const outTail = tailLogLines(logFile, 8);
   if (outTail) console.log(outTail);
-  const baseUrl = `http://${probeHost}:${cfg.web.port}`;
-  const chan = resolveChannelSpec(cfg);
-  const endpointHint = chan.name === 'sim'
-    ? `自聊模拟 ${baseUrl}/sim（诊断台 ${baseUrl}/debug）`
-    : `本地诊断台 ${baseUrl}/debug`;
   console.log(`✓ co-bot 已启动（PID ${pid}，${endpointHint}）`);
 }
 
@@ -125,14 +192,20 @@ interface DaemonStatusResp {
   im?: { kind?: string; connected?: boolean };
 }
 
-async function statusDaemon(cfg: AppConfig, pidFile: string): Promise<void> {
+async function statusDaemon(cfg: AppConfig, pidFile: string, watchdogPidFile: string): Promise<void> {
   const pid = readPidFile(pidFile);
   const alive = Boolean(pid && isPidAlive(pid));
+  const wPid = readPidFile(watchdogPidFile);
+  const wAlive = Boolean(wPid && isPidAlive(wPid));
+  if (wPid && !wAlive) fs.rmSync(watchdogPidFile, { force: true });
+
   const baseUrl = `http://${probeHostOf(cfg.web.host)}:${cfg.web.port}`;
   let st: DaemonStatusResp | null = null;
   try {
     st = await probeHttpJson<DaemonStatusResp>(`${baseUrl}/api/status`, 1500);
   } catch { /* unreachable */ }
+
+  const guardTag = wAlive ? `，🛡️ 看门狗 PID ${wPid} 守护中` : '';
 
   if (alive && st?.ok) {
     const omb = st.openmausbot;
@@ -144,14 +217,18 @@ async function statusDaemon(cfg: AppConfig, pidFile: string): Promise<void> {
     const imSummary = chName && chName !== 'sim'
       ? `，通道 ${chName}: ${chConnected ? '已连接' : '重连中'}`
       : '';
-    console.log(`🟢 co-bot 运行中（PID ${pid}，${baseUrl}，${ombSummary}${imSummary}）`);
+    console.log(`🟢 co-bot 运行中（PID ${pid}，${baseUrl}，${ombSummary}${imSummary}${guardTag}）`);
     return;
   }
   if (alive) {
-    console.log(`🟡 co-bot 进程存在（PID ${pid}），但 ${baseUrl}/api/status 暂未就绪`);
+    console.log(`🟡 co-bot 进程存在（PID ${pid}${guardTag}），但 ${baseUrl}/api/status 暂未就绪`);
     return;
   }
   if (pid) fs.rmSync(pidFile, { force: true });
+  if (wAlive) {
+    console.log(`🟡 co-bot 正在由看门狗自动拉起恢复（🛡️ 看门狗 PID ${wPid} 运行中）`);
+    return;
+  }
   if (st?.ok) {
     console.log(`🟡 ${baseUrl} 已有 co-bot 在线（非本 PID 文件托管）`);
     return;
@@ -160,12 +237,35 @@ async function statusDaemon(cfg: AppConfig, pidFile: string): Promise<void> {
   process.exitCode = 1;
 }
 
-function logsDaemon(logFile: string, errFile: string): void {
+function logsDaemon(logFile: string, errFile: string, watchdogLogFile: string): void {
   printManagedLogs(logFile, errFile, 40);
+  const wTail = tailLogLines(watchdogLogFile, 20);
+  if (wTail) console.log(`=== ${watchdogLogFile} ===\n${wTail}`);
+}
+
+async function waitForWatchdogRespawn(
+  cfg: AppConfig,
+  pidFile: string,
+  oldPid: number | null,
+  timeoutMs = 12_000,
+): Promise<number> {
+  const healthUrl = `http://${probeHostOf(cfg.web.host)}:${cfg.web.port}/api/health`;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const curPid = readPidFile(pidFile);
+    if (curPid && curPid !== oldPid && isPidAlive(curPid)) {
+      try {
+        const h = await probeHttpJson<{ ok?: boolean }>(healthUrl, 600);
+        if (h?.ok !== false) return curPid;
+      } catch { /* wait */ }
+    }
+    await new Promise((r) => setTimeout(r, 120));
+  }
+  throw new Error(`等待看门狗拉起新 co-bot 超时（>${timeoutMs}ms）`);
 }
 
 async function main(): Promise<void> {
-  const { action, help, all, dry, extraArgs } = parseArgs(process.argv.slice(2));
+  const { action, help, all, dry, permanent, noWatchdog, extraArgs } = parseArgs(process.argv.slice(2));
   if (help) {
     usage();
     return;
@@ -175,23 +275,62 @@ async function main(): Promise<void> {
   const pidFile = path.join(cfg.dataDir, 'cobot.pid');
   const logFile = path.join(cfg.dataDir, 'cobot.log');
   const errFile = path.join(cfg.dataDir, 'cobot.err.log');
+  const watchdogPidFile = path.join(cfg.dataDir, 'watchdog.pid');
+  const watchdogLogFile = path.join(cfg.dataDir, 'watchdog.log');
+  const watchdogErrFile = path.join(cfg.dataDir, 'watchdog.err.log');
 
   if (action === 'install-service') {
     installService(cfg, { dry, extraArgs });
   } else if (action === 'uninstall-service') {
     uninstallService(cfg, { dry, extraArgs });
   } else if (action === 'stop') {
-    await stopManagedProcess({ name: 'co-bot', pidFile });
-    if (all) await stopOpenMausBot(cfg);
+    if (permanent) {
+      await stopManagedProcess({ name: 'co-bot 看门狗', pidFile: watchdogPidFile });
+      await stopManagedProcess({ name: 'co-bot', pidFile });
+      if (all) await stopOpenMausBot(cfg);
+    } else {
+      await stopManagedProcess({ name: 'co-bot', pidFile });
+      if (all) await stopOpenMausBot(cfg);
+      const wPid = readPidFile(watchdogPidFile);
+      if (wPid && isPidAlive(wPid)) {
+        console.log(`🛡️ 看门狗仍在运行（PID ${wPid}），co-bot 将自动拉起恢复；如需彻底永久停机，请执行：npm run stop -- --permanent`);
+      }
+    }
   } else if (action === 'restart') {
-    await stopManagedProcess({ name: 'co-bot', pidFile });
-    await startDaemon(cfg, { pidFile, logFile, errFile, extraArgs });
+    const wPid = readPidFile(watchdogPidFile);
+    if (wPid && isPidAlive(wPid) && !noWatchdog) {
+      const oldPid = readPidFile(pidFile);
+      await stopManagedProcess({ name: 'co-bot', pidFile });
+      const newPid = await waitForWatchdogRespawn(cfg, pidFile, oldPid);
+      console.log(`✓ co-bot 已由看门狗重启（PID ${newPid}，🛡️ 看门狗 PID ${wPid}）`);
+    } else {
+      await stopManagedProcess({ name: 'co-bot', pidFile });
+      await startDaemon(cfg, {
+        pidFile,
+        logFile,
+        errFile,
+        watchdogPidFile,
+        watchdogLogFile,
+        watchdogErrFile,
+        noWatchdog,
+        extraArgs,
+      });
+    }
   } else if (action === 'status') {
-    await statusDaemon(cfg, pidFile);
+    await statusDaemon(cfg, pidFile, watchdogPidFile);
   } else if (action === 'logs') {
-    logsDaemon(logFile, errFile);
+    logsDaemon(logFile, errFile, watchdogLogFile);
   } else {
-    await startDaemon(cfg, { pidFile, logFile, errFile, extraArgs });
+    await startDaemon(cfg, {
+      pidFile,
+      logFile,
+      errFile,
+      watchdogPidFile,
+      watchdogLogFile,
+      watchdogErrFile,
+      noWatchdog,
+      extraArgs,
+    });
   }
 }
 

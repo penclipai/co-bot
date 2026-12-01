@@ -8,13 +8,13 @@
 
 | 命令 | 说明 |
 | --- | --- |
-| `npm run daemon` | 通用后台启动（优先确保本机回环 OpenMausBot 就绪并设 CLI 主 Bot `computer=off`，再启动 `co-bot`） |
+| `npm run daemon` | 看门狗守护后台启动（自动按需拉起 OpenMausBot CLI 与 `co-bot`，支持崩溃/假死/误执行 `npm run stop` 后自动恢复；加 `-- --no-watchdog` 退回单进程调试） |
 | `npm start` / `npm run sim` | 前台启动（`sim` 强制使用 Web 模拟器，访问 `http://127.0.0.1:8787/sim`） |
-| `npm run status` / `restart` / `stop` | 查看状态 / 平滑重启 / 停止 `co-bot`（`npm run stop -- --all` 连带停止托管的 OpenMausBot CLI） |
+| `npm run status` / `restart` / `stop` | 查看状态（含看门狗与 `/api/status` 的 `watchdog`）/ 平滑重启 / 停止主进程（看门狗会在约 2 秒内自动拉起恢复；加 `-- --permanent` 彻底永久停机，加 `-- --all` 连带停止 OpenMausBot CLI） |
 | `npm run omb -- status` | 单独管理托管的 OpenMausBot CLI（支持 `ensure\|start\|stop\|restart\|status\|logs`） |
 | `npm run check` | 校验 `config.json`、部署安全基线、零三方依赖与 OpenMausBot 状态（支持 `-- --fix-cli` 与 `-- --offline` 离线审计） |
 | `npm run pair` | OpenMausBot 桌面端一次性配对（弹窗点 Allow，或传 `-- <12位配对码>`） |
-| `npm run daemon -- install-service` | 安装开机自启（先加 `--dry` 预览 `systemd --user` / `LaunchAgents` / Windows 启动项；`uninstall-service` 卸载） |
+| `npm run daemon -- install-service` | 安装 OS 无条件保活开机自启（`Restart=always` / `KeepAlive=true` / Windows 每分钟 Task Scheduler 巡检；先加 `--dry` 预览，`uninstall-service` 卸载） |
 | `npm run typecheck` | 运行 `tsc --noEmit` 静态严格类型检查 |
 | `npm run lint` / `lint:fix` | 运行 ESLint 规范与单文件 1000 行上限校验 / 自动修复格式 |
 | `npm run verify` | 一键串联 `npm run typecheck && npm run lint && npm test && npm run channel:test -- --dry` |

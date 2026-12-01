@@ -231,6 +231,8 @@ test('scripts/service.ts: cross-platform service specs, dry-run install/uninstal
   assert.equal(linux.kind, 'systemd-user');
   assert.equal(linux.filePath, '/home/alice/.config/systemd/user/co-bot.service');
   assert.match(linux.content, /ExecStart=\/usr\/local\/bin\/node --no-deprecation "\/srv\/co bot\/src\/index\.ts" --ensure-omb --config/);
+  assert.match(linux.content, /Restart=always/);
+  assert.match(linux.content, /RestartSec=3/);
   assert.match(linux.content, /StandardOutput=append:\/srv\/co%%bot\/data\/cobot\.log/);
 
   const mac = buildServiceSpec(cfg, {
@@ -245,6 +247,7 @@ test('scripts/service.ts: cross-platform service specs, dry-run install/uninstal
   assert.match(mac.content, /<string>com\.cobot\.agent<\/string>/);
   assert.match(mac.content, /\/opt\/node &amp; bin\/node/);
   assert.match(mac.content, /<string>--ensure-omb<\/string>/);
+  assert.match(mac.content, /<key>KeepAlive<\/key>\r?\n\s*<true\/>/);
 
   const win = buildServiceSpec({ dataDir: 'D:\\co bot\\data' }, {
     platform: 'win32',
@@ -258,30 +261,41 @@ test('scripts/service.ts: cross-platform service specs, dry-run install/uninstal
   assert.match(win.content, /WScript\.Shell/);
   assert.match(win.content, /scripts\\daemon\.ts/);
   assert.match(win.content, /, 0, False/);
+  assert.equal(win.installCommands[0]?.[0], 'schtasks');
+  assert.ok(win.installCommands[0]?.[1].includes('/Create'));
+  assert.ok(win.uninstallCommands[0]?.[1].includes('/Delete'));
 
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cobot-svc-'));
+  const ranCmds: Array<[string, string[]]> = [];
+  const mockRunCmd = ((cmd: string, args: string[]) => {
+    ranCmds.push([cmd, args]);
+    return { status: 0, stdout: '', stderr: '' };
+  }) as unknown as NonNullable<Parameters<typeof installService>[1]>['runCmd'];
   const dryLogs: string[] = [];
   const dryRes = installService(
     { dataDir: path.join(tmpRoot, 'data') },
-    { dry: true, platform: 'win32', appDataDir: tmpRoot, log: (s) => dryLogs.push(String(s)) },
+    { dry: true, platform: 'win32', appDataDir: tmpRoot, runCmd: mockRunCmd, log: (s) => dryLogs.push(String(s)) },
   );
   assert.equal(dryRes.dry, true);
   assert.equal(fs.existsSync(dryRes.spec.filePath), false, '--dry 不应写入任何文件');
+  assert.equal(ranCmds.length, 0);
   assert.ok(dryLogs.some((l) => l.includes('[dry-run]')));
 
   const realRes = installService(
     { dataDir: path.join(tmpRoot, 'data') },
-    { dry: false, platform: 'win32', appDataDir: tmpRoot, log: () => {} },
+    { dry: false, platform: 'win32', appDataDir: tmpRoot, runCmd: mockRunCmd, log: () => {} },
   );
   assert.equal(realRes.installed, true);
   assert.equal(fs.existsSync(realRes.spec.filePath), true);
+  assert.equal(ranCmds.at(-1)?.[0], 'schtasks');
 
   const unRes = uninstallService(
     { dataDir: path.join(tmpRoot, 'data') },
-    { dry: false, platform: 'win32', appDataDir: tmpRoot, log: () => {} },
+    { dry: false, platform: 'win32', appDataDir: tmpRoot, runCmd: mockRunCmd, log: () => {} },
   );
   assert.equal(unRes.removed, true);
   assert.equal(fs.existsSync(realRes.spec.filePath), false);
+  assert.equal(ranCmds.length, 2);
 
   const daemonScript = path.join(APP_ROOT, 'scripts', 'daemon.ts');
   const cliDry = await execFileAsync(process.execPath, [daemonScript, 'install-service', '--dry'], { cwd: os.tmpdir() });

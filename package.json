@@ -11,6 +11,7 @@
     "start": "node src/index.ts",
     "sim": "node src/index.ts --channel sim",
     "daemon": "node scripts/daemon.ts",
+    "watchdog": "node scripts/watchdog.ts",
     "restart": "node scripts/daemon.ts restart",
     "stop": "node scripts/daemon.ts stop",
     "status": "node scripts/daemon.ts status",

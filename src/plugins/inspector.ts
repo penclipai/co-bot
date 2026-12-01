@@ -1,3 +1,5 @@
+import path from 'node:path';
+import { isPidAlive, readPidFile } from '../../scripts/omb.ts';
 import { clipSummary, normalizeCapabilities } from '../core/channel-contract.ts';
 import { redactSecrets } from '../core/chat-context.ts';
 import type { OpenMausBotBridge } from '../openmausbot/bridge.ts';
@@ -112,9 +114,15 @@ export const inspectorPlugin: KernelPlugin = {
       const imContext = ctx.has('imContext') ? ctx.get<ImContextService>('imContext') : null;
       const omb = ombSvc ? await ombSvc.probe() : null;
       const snap = channelSnapshot();
+      const watchdogPid = cfg.dataDir ? readPidFile(path.join(cfg.dataDir, 'watchdog.pid')) : null;
+      const watchdogActive = Boolean(watchdogPid && isPidAlive(watchdogPid));
       return {
         ok: true,
         runtime: runtimeSnapshot(),
+        watchdog: {
+          active: watchdogActive,
+          pid: watchdogActive ? watchdogPid : null,
+        },
         trigger: cfg.selfChat?.trigger ?? '@bot',
         openmausbot: omb,
         im: snap.status,
