@@ -26,6 +26,7 @@ const ECHO_TTL = 3 * 60 * 1000;
 
 interface BridgeStateFile {
   selfChatId?: string;
+  chiefBotId?: string | null;
   focus?: BridgeFocus | null;
   lastBotReplyAt?: number;
   inboxSeq?: number;
@@ -75,6 +76,9 @@ export function loadBridgeState(bridge: OpenMausBotBridge): void {
     if (typeof raw?.selfChatId === 'string' && raw.selfChatId) {
       bridge.learnedSelfChatId = raw.selfChatId;
       if (bridge.transport && !bridge.transport.selfChatId) bridge.transport.selfChatId = raw.selfChatId;
+    }
+    if (typeof raw?.chiefBotId === 'string' && raw.chiefBotId.trim()) {
+      bridge.chiefBotId = raw.chiefBotId.trim();
     }
     if (raw?.focus?.botId) {
       bridge.focus = {
@@ -241,6 +245,7 @@ function writeBridgeStateNow(bridge: OpenMausBotBridge): void {
     const storeRef = bridge.imContext?.store ?? bridge.localContextStore;
     writeJsonAtomic(bridge.stateFile, {
       selfChatId: bridge.selfChat,
+      chiefBotId: bridge.chiefBotId || null,
       focus: bridge.focus,
       lastBotReplyAt: bridge.lastBotReplyAt || 0,
       inboxSeq: bridge.inboxSeq || 0,

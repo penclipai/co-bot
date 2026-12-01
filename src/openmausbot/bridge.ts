@@ -74,6 +74,7 @@ export class OpenMausBotBridge {
   dataDir?: string;
   trigger: string;
   botName: string;
+  chiefBot: string;
   syncChiefIdentity: boolean;
   chiefIdentitySynced = false;
   syncingChiefPromise: Promise<boolean> | null = null;
@@ -213,6 +214,7 @@ export class OpenMausBotBridge {
     dataDir,
     trigger = '@bot',
     botName = 'co-bot',
+    chiefBot = '',
     syncChiefIdentity = false,
     commandDevices = [],
     proactive = true,
@@ -266,6 +268,7 @@ export class OpenMausBotBridge {
     this.dataDir = dataDir;
     this.trigger = trigger;
     this.botName = String(botName || 'co-bot').trim() || 'co-bot';
+    this.chiefBot = String(chiefBot || '').trim();
     this.syncChiefIdentity = Boolean(syncChiefIdentity);
     this.commandDevices = commandDevices;
     this.proactive = proactive;

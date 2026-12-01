@@ -11,6 +11,7 @@ import { extensionsPlugin } from './plugins/extensions.ts';
 import { imContextPlugin } from './plugins/im-context.ts';
 import { inspectorPlugin } from './plugins/inspector.ts';
 import { openmausbotPlugin, type OpenMausBotService } from './plugins/openmausbot.ts';
+import { pickChiefBot } from './openmausbot/client.ts';
 import { webPlugin } from './plugins/web.ts';
 import type { AppConfig, KernelPlugin } from './types.ts';
 
@@ -115,7 +116,7 @@ async function main(): Promise<void> {
     if (probe.authErr) {
       console.warn(`[co-bot] OpenMausBot Token 已失效或被撤销（${probe.authErr.status}），请重新运行：npm run pair`);
     } else {
-      const chief = probe.visible.find((b) => b.chiefOfStaff) ?? probe.visible[0];
+      const chief = pickChiefBot(probe.visible, { chiefBot: cfg.selfChat.chiefBot });
       console.log(`[co-bot] 已连接 OpenMausBot v${probe.health.version ?? '?'}（${probe.visible.length} 个可见 Bot，主 Bot：${chief?.name ?? '无'}）`);
       if (probe.desktopManaged && !probe.paired) {
         console.warn('[co-bot] 检测到 OpenMausBot 桌面端模式且未配对，发送消息会被 403 拒绝。请运行：npm run pair（桌面端一键允许）或 npm run pair -- <12位配对码>');

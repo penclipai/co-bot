@@ -2,7 +2,7 @@ import { ensureOpenMausBot, isLoopbackUrl } from '../../scripts/omb.ts';
 import { clipSummary } from '../core/channel-contract.ts';
 import type { CommandRegistry } from '../core/extensions.ts';
 import { OpenMausBotBridge } from '../openmausbot/bridge.ts';
-import { OpenMausBotClient } from '../openmausbot/client.ts';
+import { OpenMausBotClient, pickChiefBot } from '../openmausbot/client.ts';
 import type { BridgeTransport, ImContextService, OmbAuthSession, OmbBot, OmbGroup, OmbHealth, OmbHttpError } from '../openmausbot/types.ts';
 import type { HooksExtensionService, KernelPlugin } from '../types.ts';
 
@@ -86,6 +86,7 @@ export const openmausbotPlugin: KernelPlugin<OpenMausBotPluginOptions> = {
       baseUrl: ombCfg.url,
       timeoutMs: ombCfg.timeoutMs,
       token: ombCfg.token,
+      chiefBot: cfg.selfChat?.chiefBot,
     });
 
     let startupProbe: ProbeOpenMausBotResult | null = null;
@@ -137,6 +138,10 @@ export const openmausbotPlugin: KernelPlugin<OpenMausBotPluginOptions> = {
       async probe() {
         try {
           const p = await probeOpenMausBot(client);
+          const primaryChief = pickChiefBot(p.visible, {
+            chiefBot: cfg.selfChat?.chiefBot,
+            preferredBotId: bridge.chiefBotId,
+          });
           return {
             ok: true,
             url: cfg.openmausbot.url,
@@ -147,18 +152,24 @@ export const openmausbotPlugin: KernelPlugin<OpenMausBotPluginOptions> = {
             sessionLabel: p.sessionLabel,
             doctor: p.health?.doctor ?? null,
             ...(p.authErr ? { authError: p.authErr.message } : {}),
-            bots: p.visible.map((x) => ({
-              id: x.id,
-              name: x.name,
-              displayName: x.chiefOfStaff ? brandName : (/^(open)?mausbot$/i.test(String(x.name || '').trim()) ? brandName : x.name),
-              chiefOfStaff: !!x.chiefOfStaff,
-              busy: !!x.busy,
-              activity: x.activity ?? 'idle',
-              replyStyle: x.replyStyle ?? 'default',
-              approvalMode: x.approvalMode ?? 'ask',
-              waitingForTeammates: Boolean(x.waitingForTeammates),
-              model: x.modelSelection?.model ?? '',
-            })),
+            bots: p.visible.map((x) => {
+              const isPrimaryChief = Boolean(primaryChief && x.id === primaryChief.id);
+              const sec = String(x.section ?? '').trim();
+              return {
+                id: x.id,
+                name: x.name,
+                displayName: isPrimaryChief ? brandName : (/^(open)?mausbot$/i.test(String(x.name || '').trim()) ? brandName : x.name),
+                chiefOfStaff: !!x.chiefOfStaff,
+                primaryChief: isPrimaryChief,
+                ...(sec ? { section: sec } : {}),
+                busy: !!x.busy,
+                activity: x.activity ?? 'idle',
+                replyStyle: x.replyStyle ?? 'default',
+                approvalMode: x.approvalMode ?? 'ask',
+                waitingForTeammates: Boolean(x.waitingForTeammates),
+                model: x.modelSelection?.model ?? '',
+              };
+            }),
             groups: p.visibleGroups.map((g) => ({
               id: g.id,
               name: g.name,

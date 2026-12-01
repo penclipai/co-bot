@@ -1,5 +1,6 @@
 import { matchProjectSpec } from '../core/projects.ts';
 import type { OpenMausBotBridge } from './bridge.ts';
+import { pickChiefBot } from './client.ts';
 import { discardPrivateDraft, formatCoordinatorInboxLines } from './chat-manager.ts';
 import {
   botCommandTarget,
@@ -59,7 +60,10 @@ export async function handleStatusCommand(
   ]);
   const visible = bots.filter((b) => !b.hidden);
   const visibleGroups = groups.filter((g) => !g.hidden && !g.dm);
-  const chief = visible.find((b) => b.chiefOfStaff) ?? visible[0];
+  const chief = pickChiefBot(bots, {
+    chiefBot: bridge.chiefBot || bridge.client?.chiefBot,
+    preferredBotId: bridge.chiefBotId,
+  }) ?? visible[0];
   const activeBot = bots.find((b) => b.id === targetBot?.id) ?? chief;
   const cmdTarget = activeBot ? botCommandTarget(bridge, activeBot.id, activeBot.name) : bridge.trigger;
 
@@ -139,7 +143,11 @@ export async function handleStatusCommand(
   const sections = [`${headerLine}\n${ctxLine}`];
   if (visible.length > 1) {
     const botLines = visible.map((b) => {
-      const role = b.chiefOfStaff ? '（主）' : '';
+      const role = b.id === chief?.id
+        ? '（主）'
+        : (b.chiefOfStaff ? '（团队总协调）' : '');
+      const section = String(b.section ?? '').trim();
+      const sec = section ? ` · ${section}` : '';
       const act = String(b.activity ?? '').trim();
       const st = act === 'dead'
         ? '🔴 异常(dead)'
@@ -150,7 +158,7 @@ export async function handleStatusCommand(
       const mod = shortMod ? ` · \`${shortMod}\`` : '';
       const apv = b.approvalMode && b.approvalMode !== 'ask' ? ` · ${b.approvalMode}` : '';
       const waitTm = b.waitingForTeammates ? ' · 等待队友' : '';
-      return `- **${showBotName(bridge, b.id, b.name)}**${role} · ${st}${mod}${apv}${waitTm}`;
+      return `- **${showBotName(bridge, b.id, b.name)}**${role}${sec} · ${st}${mod}${apv}${waitTm}`;
     });
     sections.push(`**🤖 团队（${visible.length}）**\n${botLines.join('\n')}`);
   }

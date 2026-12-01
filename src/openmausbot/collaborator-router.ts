@@ -7,6 +7,7 @@ import {
 import { clip } from '../format.ts';
 import type { ChatType, InboundEvent } from '../types.ts';
 import type { OpenMausBotBridge } from './bridge.ts';
+import type { PickChiefBotOptions } from './client.ts';
 import { isExternalChatAllowed } from './chat-manager.ts';
 import { formatDelegationRequest, generateDelegationId } from './delegation.ts';
 import { allocateInboxRef, recordClosedInboxRef } from './inbox.ts';
@@ -123,6 +124,11 @@ async function handleDelegationResponse(bridge: OpenMausBotBridge, ev: InboundEv
   bridge.notifySelf({ title: `协作结果 · ${fromName}`, body: parsedRes.body, chatId: bridge.selfChat });
 }
 
+const chiefResolveOpts = (bridge: OpenMausBotBridge): PickChiefBotOptions => ({
+  chiefBot: bridge.chiefBot || bridge.client?.chiefBot,
+  preferredBotId: bridge.chiefBotId,
+});
+
 export async function resolveBotTarget(
   bridge: OpenMausBotBridge,
   mention: string,
@@ -132,10 +138,11 @@ export async function resolveBotTarget(
 ): Promise<{ targetBot: OmbTargetBot | null; isDefault: boolean }> {
   let targetBot: OmbTargetBot | null;
   let resolvedDefault = isDefault;
+  const resolveOpts = chiefResolveOpts(bridge);
   if (isDefault) {
-    targetBot = await bridge.client.resolveBot('');
+    targetBot = await bridge.client.resolveBot('', resolveOpts);
   } else {
-    targetBot = await bridge.client.resolveBot(mention);
+    targetBot = await bridge.client.resolveBot(mention, resolveOpts);
     if (!targetBot && typeof bridge.client.resolveGroup === 'function') {
       const grp = await bridge.client.resolveGroup(mention);
       if (grp) targetBot = { ...grp, isGroup: true };
@@ -143,7 +150,7 @@ export async function resolveBotTarget(
     // 原生 IM `@自己` 触发时（mentionsMe=true），回退路由到默认主 Bot
     if (!targetBot && allowMentionsMeFallback && ev?.mentionsMe) {
       resolvedDefault = true;
-      targetBot = await bridge.client.resolveBot('');
+      targetBot = await bridge.client.resolveBot('', resolveOpts);
     }
   }
   return { targetBot, isDefault: resolvedDefault };
@@ -187,7 +194,7 @@ export async function resolveExplicitTrigger(
       return Boolean(label && label === parsed.mention.toLowerCase());
     });
     if (nonSelfMentioned) {
-      const targetBot = await bridge.client.resolveBot('');
+      const targetBot = await bridge.client.resolveBot('', chiefResolveOpts(bridge));
       if (targetBot) {
         return {
           parsed: { mention: bridge.trigger, bang: false, bodyText: rawText.trim(), isDefault: true, atStart: false },
@@ -363,9 +370,10 @@ export async function handleCollaboratorEvent(
   }
 
   const collabBotRef = String(bridge.chats.collaboratorBot ?? '').trim();
+  const resolveOpts = chiefResolveOpts(bridge);
   const resolvedChief = collabBotRef
-    ? await bridge.client.resolveBot(collabBotRef)
-    : await bridge.client.resolveBot('');
+    ? await bridge.client.resolveBot(collabBotRef, resolveOpts)
+    : await bridge.client.resolveBot('', resolveOpts);
   if (!resolvedChief) {
     if (collabBotRef) {
       bridge.policyDenials += 1;

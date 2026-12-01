@@ -89,6 +89,7 @@ export interface SelfChatConfig {
   autoHealCooldownMs: number;
   outPrefix: string;
   botName: string;
+  chiefBot: string;
 }
 
 export interface CollaboratorRule {

@@ -4,6 +4,7 @@
 import { clip } from '../format.ts';
 import type { ChatType } from '../types.ts';
 import type { OpenMausBotBridge } from './bridge.ts';
+import { pickChiefBot, type PickChiefBotOptions } from './client.ts';
 import { rememberBounded, trimMapCap } from './mentions.ts';
 import {
   COBOT_COORDINATOR_PROFILE,
@@ -35,6 +36,11 @@ export async function getCachedBotRoster(
   return { bots, groups };
 }
 
+const chiefOpts = (bridge: OpenMausBotBridge): PickChiefBotOptions => ({
+  chiefBot: bridge.chiefBot || bridge.client?.chiefBot,
+  preferredBotId: bridge.chiefBotId,
+});
+
 /** 幂等同步 OpenMausBot 主 Bot 的 co-bot 名称、职责标题与受管 Soul。 */
 export async function syncChiefBotIdentity(
   bridge: OpenMausBotBridge,
@@ -47,9 +53,9 @@ export async function syncChiefBotIdentity(
   bridge.syncingChiefPromise = (async () => {
     try {
       const list = Array.isArray(bots) ? bots : ((await getCachedBotRoster(bridge))?.bots ?? []);
-      const visible = list.filter((b) => b && !b.hidden);
-      const chief = visible.find((b) => b.chiefOfStaff) ?? visible[0];
+      const chief = pickChiefBot(list, chiefOpts(bridge));
       if (!chief?.id) return false;
+      const prevChiefId = bridge.chiefBotId;
       bridge.chiefBotId = chief.id;
 
       const rawName = String(chief.name ?? '').trim();
@@ -98,7 +104,7 @@ export async function syncChiefBotIdentity(
           stateNormDirty = true;
         }
       }
-      if (stateNormDirty) bridge.saveState();
+      if (stateNormDirty || chief.id !== prevChiefId) bridge.saveState();
       bridge.chiefIdentitySynced = true;
       return true;
     } catch (e) {
@@ -122,8 +128,12 @@ export async function refreshMultiBot(
     const visible = bots.filter((b) => !b.hidden);
     const visibleGroups = groups.filter((g) => !g.hidden && !g.dm);
     bridge.multiBotCache = visible.length > 1 || visibleGroups.length > 0;
-    const chief = visible.find((b) => b.chiefOfStaff) ?? visible[0] ?? null;
+    const prevChiefId = bridge.chiefBotId;
+    const chief = pickChiefBot(bots, chiefOpts(bridge));
     bridge.chiefBotId = chief?.id ?? null;
+    if (bridge.chiefBotId && bridge.chiefBotId !== prevChiefId) {
+      bridge.saveState();
+    }
     const indexEntities = <T extends { id: string; name: string; threadId: string; mainThreadId?: string; tasks?: OmbTaskSummary[] }>(
       list: T[],
       byId: Map<string, T>,

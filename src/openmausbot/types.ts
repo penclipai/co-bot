@@ -72,6 +72,10 @@ export interface OmbBot {
   mainThreadId?: string;
   hidden?: boolean;
   chiefOfStaff?: boolean;
+  section?: string;
+  defaultBot?: boolean | Record<string, unknown>;
+  createdAt?: number;
+  managedSections?: string[];
   busy?: boolean;
   activity?: string;
   approvalMode?: string;
@@ -733,6 +737,7 @@ export interface BridgeOptions {
   dataDir?: string;
   trigger?: string;
   botName?: string;
+  chiefBot?: string;
   syncChiefIdentity?: boolean;
   commandDevices?: string[];
   proactive?: boolean;

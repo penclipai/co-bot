@@ -84,6 +84,57 @@ function matchByNameOrId<T extends { id: string; name?: string }>(pool: T[], q: 
     ?? null;
 }
 
+export interface PickChiefBotOptions {
+  chiefBot?: string | null;
+  preferredBotId?: string | null;
+}
+
+/**
+ * 在多团队 / 多 chiefOfStaff 场景下确定默认主 Bot，不依赖数组下标顺序或 Bot 名称：
+ * 显式配置 selfChat.chiefBot -> 已持久化 chiefBotId -> defaultBot / 根级无 section -> 最早 createdAt。
+ */
+export function pickChiefBot(bots: OmbBot[], opts: PickChiefBotOptions = {}): OmbBot | null {
+  const visible = bots.filter((b) => b && !b.hidden);
+  const pool = visible.length ? visible : bots.filter(Boolean);
+  if (!pool.length) return null;
+
+  const explicit = String(opts.chiefBot || '').trim();
+  if (explicit) {
+    const matched = matchByNameOrId(pool, explicit);
+    if (matched) return matched;
+  }
+
+  const chiefs = pool.filter((b) => b.chiefOfStaff);
+  let candidates = chiefs.length ? chiefs : pool;
+  if (candidates.length === 1) return candidates[0];
+
+  const preferred = String(opts.preferredBotId || '').trim();
+  if (preferred) {
+    const pinned = candidates.find((b) => b.id === preferred);
+    if (pinned) return pinned;
+  }
+
+  const defaultMarked = candidates.filter((b) => Boolean(b.defaultBot));
+  if (defaultMarked.length > 0) candidates = defaultMarked;
+
+  const unsectioned = candidates.filter((b) => !String(b.section ?? '').trim());
+  if (unsectioned.length > 0) candidates = unsectioned;
+  if (candidates.length === 1) return candidates[0];
+
+  const withTime = candidates.filter((b) => typeof b.createdAt === 'number' && Number.isFinite(b.createdAt) && b.createdAt > 0);
+  if (withTime.length > 0) {
+    let earliest = withTime[0];
+    for (let i = 1; i < withTime.length; i += 1) {
+      if ((withTime[i].createdAt as number) < (earliest.createdAt as number)) {
+        earliest = withTime[i];
+      }
+    }
+    return earliest;
+  }
+
+  return candidates[0] ?? null;
+}
+
 function buildMsgBody({
   text,
   threadId,
@@ -120,15 +171,18 @@ export class OpenMausBotClient {
   baseUrl: string;
   timeoutMs: number;
   token: string;
+  chiefBot: string;
 
-  constructor({ baseUrl = 'http://127.0.0.1:8799', timeoutMs = 15_000, token = '' }: {
+  constructor({ baseUrl = 'http://127.0.0.1:8799', timeoutMs = 15_000, token = '', chiefBot = '' }: {
     baseUrl?: string;
     timeoutMs?: number;
     token?: string;
+    chiefBot?: string;
   } = {}) {
     this.baseUrl = String(baseUrl).replace(/\/+$/, '');
     this.timeoutMs = timeoutMs;
     this.token = String(token ?? '').trim();
+    this.chiefBot = String(chiefBot ?? '').trim();
   }
 
   /** 更新内存中的配对 Bearer Token。 */
@@ -236,15 +290,22 @@ export class OpenMausBotClient {
     return { bots: Array.isArray(data.bots) ? data.bots : [], groups: Array.isArray(data.groups) ? data.groups : [] };
   }
 
-  /** 解析 @提及 的目标 Bot；默认（@bot / @ai / @主bot / @co-bot）返回 chiefOfStaff 或第一个可见 Bot。 */
-  async resolveBot(mention = ''): Promise<OmbBot | null> {
+  /** 解析 @提及 的目标 Bot；默认（@bot / @ai / @主bot / @default / @chief）由 pickChiefBot 稳定挑选主协调 Bot。 */
+  async resolveBot(mention = '', opts: PickChiefBotOptions = {}): Promise<OmbBot | null> {
     const { bots } = await this.listBots();
     const visible = bots.filter((b) => !b.hidden);
     const pool = visible.length ? visible : bots;
     if (!pool.length) return null;
     const q = String(mention ?? '').trim();
-    if (!q || /^(bot|ai|主bot|co-bot|cobot|default|chief)$/i.test(q)) {
-      return pool.find((b) => b.chiefOfStaff) ?? pool[0];
+    const pickOpts: PickChiefBotOptions = {
+      chiefBot: opts.chiefBot ?? this.chiefBot,
+      preferredBotId: opts.preferredBotId,
+    };
+    if (!q || /^(bot|ai|主bot|default|chief)$/i.test(q)) {
+      return pickChiefBot(pool, pickOpts);
+    }
+    if (/^(co-?bot)$/i.test(q)) {
+      return matchByNameOrId(pool, q) ?? pickChiefBot(pool, pickOpts);
     }
     return matchByNameOrId(pool, q);
   }

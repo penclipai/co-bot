@@ -65,6 +65,7 @@ export const defaults: AppConfig = {
     autoHealCooldownMs: 30_000,
     outPrefix: '',
     botName: 'co-bot',
+    chiefBot: '',
   },
   chats: {
     mode: 'owner_everywhere',
@@ -207,6 +208,9 @@ export function validateConfig(rawConfig: unknown = {}): { ok: boolean; errors: 
     if (typeof selfChat.botName !== 'string' || !selfChat.botName.trim()) {
       errors.push('selfChat.botName 必须为非空字符串');
     }
+  }
+  if (selfChat?.chiefBot !== undefined && typeof selfChat.chiefBot !== 'string') {
+    errors.push('selfChat.chiefBot 必须为字符串');
   }
   if (selfChat?.longReplyFormat !== undefined) {
     if (!['auto', 'html', 'md', 'both'].includes(String(selfChat.longReplyFormat))) {
