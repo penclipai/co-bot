@@ -435,8 +435,8 @@ test('UX regression: tool.step short targets, path/command fallback sanitization
     client: new OpenMausBotClient({ baseUrl: omb.baseUrl }),
     transport,
     dataDir,
-    progressDelayMs: 25,
-    progressIntervalMs: 45,
+    progressDelayMs: 30,
+    progressIntervalMs: 80,
     maxProgressUpdates: 5,
   });
 
@@ -485,14 +485,14 @@ test('UX regression: tool.step short targets, path/command fallback sanitization
           threadId,
           event: { type: 'content.delta', threadId, streamKind: 'assistant_text' },
         });
-      }, 125);
+      }, 150);
 
       setTimeout(() => {
         const fin = { id: nextId(), role: 'bot', kind: 'text', threadId, requestMessageId: reqMsg.id, text: '验证通过。', turnTerminal: true };
         messages.push(fin);
         jobs.set(threadId, { state: 'completed', version: `v_${reqMsg.id}`, needsInput: [] });
         broadcast({ kind: 'message', threadId, message: fin });
-      }, 210);
+      }, 250);
     });
 
     await transport.emitUser('@bot 跑一下验证');

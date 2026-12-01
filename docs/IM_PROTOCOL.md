@@ -44,6 +44,7 @@
 | `notify` | `boolean` | 按是否实现 `notify` 推断 | 若"给自己发自聊消息"手机端无系统通知，实现 `notify()` 并设为 `true` |
 | `maxChars` | `number` | `0` | 单条文本硬上限（例如 `2000`）；`0` 表示沿用 `selfChat.resultChars`（默认 `1500`） |
 | `multiDevice` | `boolean` | `false` | 是否在 `device` 中区分 `mobile` / `desktop` / `pad` / `web`，配合 `commandDevices` 过滤 |
+| `presence` | `boolean` | `false` | 可选：是否推流手机端自聊进入/离开事件（`kind: 'presence'`）；未启用或未推流时网关保持默认行为不变 |
 
 ---
 
@@ -74,7 +75,7 @@
 | 附件列表 | `attachments?: InboundAttachment[]` | `files?: Array<{ fileId, name, ... }>` | 否 | 附件字段见 3.4 |
 | 发送端设备 | `device?: InboundDevice` | `fromDevice?: InboundDevice` | 否 | `id`、`type`（`'mobile' \| 'desktop' \| 'pad' \| 'web' \| 'unknown'`）、`name` |
 
-> **强建议**：真实 IM 对接优先使用 [channel-contract.ts](../src/core/channel-contract.ts) 导出的类型安全构造器 `createInboundMessage(...)` / `createRecallEvent(...)`；混写标准字段与扁平字段（如在扁平结构里写 `replyTo` 或在标准结构里写 `fromId`）会触发契约告警（在 `strictContract: true` 时直接报错）。
+> **强建议**：真实 IM 对接优先使用 [channel-contract.ts](../src/core/channel-contract.ts) 导出的类型安全构造器 `createInboundMessage(...)` / `createRecallEvent(...)` / `createPresenceEvent(...)`；混写标准字段与扁平字段（如在扁平结构里写 `replyTo` 或在标准结构里写 `fromId`）会触发契约告警（在 `strictContract: true` 时直接报错）。
 
 ### 3.2 撤回事件（Recall）
 
@@ -94,6 +95,31 @@
 
 - 扁平别名：`recalledMsgId` / `targetMsgId` / `revokedMsgId`。
 - 网关收到后立即从内存上下文、`ChatContextStore`、`fileMsgs`、`msgRoute`、`data/in/pull` 拉取缓存、衍生待办（`privateDrafts` / `pendingSendBacks` / `pendingFollowUps`）及 `/api/context/history` 分页/搜索结果中永久过滤或擦除该消息，并将 `recalledMsgIds` 墓碑持久化至 `data/bridge-state.json` 防止重启回流。
+
+#### 自聊在场事件（Presence，可选按需启用）
+
+若底层 `im-ipc` 可监听用户进入/离开手机端自聊会话，可按需投递 `kind: 'presence'`（推荐使用 `createPresenceEvent({ chat, state, device })`）：
+
+```ts
+ipc.on('self_chat_presence', (raw) => {
+  onEvent(createPresenceEvent({
+    chat: { id: encodeScopedChatId('self', String(raw.conversationId)), type: 'self' },
+    state: raw.entered ? 'entered' : 'left',
+    device: { id: String(raw.deviceId || ''), type: 'mobile' },
+  }, { selfId: options.selfId, selfChatId: options.selfChatId }));
+});
+```
+
+- **字段归一化**：兼容 `kind`/`type`/`eventType: 'presence'`；状态字段 `presence`/`state`/`action` 映射规则为 `entered`/`enter`/`focus`/`open` -> `'entered'`、`left`/`leave`/`blur`/`close` -> `'left'`；未传 `chat.id`/`chatId` 时自动回退到已配置的 `selfChatId`；对 `presence` 事件放行严格 `msgId`/`userId` `idPatterns` 校验。
+- **完全按需激活**：从未收到 `presence` 事件的通道状态保持 `'unknown'`，原有 `progressDelayMs`、`followUpWindowMs` 与 `notify()` 行为保持 100% 不变。
+
+| 当前在场态（`selfChatPresence`） | 进度心跳 & 中间口语 | 系统通知 `notify()` | 自聊免 `@` 续聊窗 | 重返自聊行为 |
+| --- | --- | --- | --- | --- |
+| `unknown`（未接入/TTL 超时） | 正常发送 | 按原逻辑发送 | `followUpWindowMs`（120s） | 正常发送 |
+| `entered`（停留在自聊页内） | 正常发送（含 `tool.step`/`runtime`） | **抑制重复通知** | 延展至 `presenceFollowUpWindowMs`（300s） | 互动刷新 `presenceEnteredTtlMs`（20m） |
+| `left`（离开超宽限期） | **静默**进度与中间气泡 | 终态完成或失败时强提醒 | **软退出续聊**（置 `lastBotReplyAt=0`） | 重返若任务仍在跑且已过延迟窗，立即补发 1 条进度快照 |
+
+- 防抖与兜底参数：`selfChat.presenceLeaveGraceMs`（默认 `15000ms`）过滤切相册/跨群复制造成的短暂抖动；停留在 `entered` 超过 `presenceEnteredTtlMs`（默认 `1200000ms`）无交互自动衰减回 `unknown`，防止手机强杀进程卡死状态。
 
 ### 3.3 统一转发协议（逐条转发与合并转发）
 
@@ -211,5 +237,6 @@ interface InboundAttachment {
    - [ ] **自聊粘性窗口转发隔离**：自聊发 `# 备忘` 私人笔记后再连发两条转发消息，期间无抢答；`@bot` 总结不泄露 `# 备忘` 内容。
    - [ ] **更早历史与撤回一致**：询问窗口外更早消息可通过 `getHistory` 翻页查到（锚点失效时返回空数组不回退最新页）；撤回消息后立即从后续上下文与翻页接口消失。
    - [ ] **`@同事` 追问闭环**：触发追问提案 -> 自聊回复 `确认发送` -> 群里真实触发目标同事移动端 `@提醒`（且不误触发 `@所有人`）-> 目标同事回复后以只读围栏隔离并仅私密回流总结至自聊。
-   - [ ] **超长结构化报告与表格拆分**：`longReplyFormat: "auto"` 下超长表格/结构化分析自动附带零脚本离线 `.html` 报告（内嵌完整 `.md` 原文）；中等长度表格跨段拆发时不截断表头。
+   - [ ] **单页 HTML 直发与单阈值长报告**：`longReplyFormat: "auto"` 下，超出 `resultChars`（默认 `1500`）的结构化长报告/含表格内容自动收口为单条精简预览并附带零脚本离线 `.html` 报告（不再双气泡软拆分）；Bot 主动生成的 `show_html` 与单页 HTML `.zip` 直接拆包/转发为 `.html` 附件。
    - [ ] **自聊 `notify` 与降级**：锁屏时自聊收到确认卡/追问结论能正常弹出手机提醒；纯文本模式下 Markdown 与超长分段正常。
+   - [ ] **自聊在场感知（可选，接入 `presence` 时）**：离开自聊页超过 `presenceLeaveGraceMs` 后静默进度与中间气泡并触发终态 `notify()`；在场时抑制重复 `notify()` 并在宽限期内短暂切屏保持续聊；任务途中重返立即补发当前进度快照。

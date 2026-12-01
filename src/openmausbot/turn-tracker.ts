@@ -129,6 +129,7 @@ export function createTurnTracker(
   const ac = new AbortController();
   const isExternal = Boolean(chatCtx?.isExternal);
   const silentProgress = Boolean(chatCtx?.silentProgress);
+  const isProgressSilenced = (): boolean => silentProgress || (!isExternal && bridge.isSelfChatAway());
   let progressTimer: ReturnType<typeof setTimeout> | null = null;
   let intermediateTimer: ReturnType<typeof setTimeout> | null = null;
   let stallTimer: ReturnType<typeof setInterval> | null = null;
@@ -259,7 +260,7 @@ export function createTurnTracker(
   };
 
   const pushProgress = async (force = false): Promise<void> => {
-    if (silentProgress) return;
+    if (isProgressSilenced()) return;
     if (settled || !latestActivity || progressCount >= bridge.maxProgressUpdates) return;
     const repeatedActivity = latestActivity === lastSentActivity;
     if (repeatedActivity && !lastProgressAt) return;
@@ -285,7 +286,7 @@ export function createTurnTracker(
   };
 
   const scheduleProgress = (): void => {
-    if (silentProgress) return;
+    if (isProgressSilenced()) return;
     if (settled || progressTimer || progressCount >= bridge.maxProgressUpdates || bridge.progressDelayMs <= 0) return;
     if (!latestActivity || (latestActivity === lastSentActivity && !lastProgressAt)) return;
     const now = bridge.now();
@@ -574,7 +575,7 @@ export function createTurnTracker(
       let undeliveredTexts = missingIntermediates.length
         ? [...missingIntermediates, ...rawUndelivered]
         : rawUndelivered;
-      if (silentProgress) {
+      if (isProgressSilenced()) {
         const terminalOnly = undeliveredTexts.filter((m) => (m.turnTerminal || m.kind === 'widget') && deliverableTextOf(m));
         if (terminalOnly.length) undeliveredTexts = terminalOnly;
       }
@@ -604,7 +605,7 @@ export function createTurnTracker(
           }
         }
         if (deliveredIntermediateIds.size > 0) {
-          if (!isExternal && startedAt >= bridge.lastByeAt) bridge.lastBotReplyAt = bridge.now();
+          if (!isExternal && startedAt >= bridge.lastByeAt && !bridge.isSelfChatAway()) bridge.lastBotReplyAt = bridge.now();
           bridge.saveState();
           await forwardBotMedia(threadId, matched, { chatId: chatCtx?.replyChatId || bridge.selfChat });
           if (!isGroup) await maybeWarnHighContext(botId, threadId, chatCtx);
@@ -621,10 +622,13 @@ export function createTurnTracker(
           await bridge.say(`${ctrlBanner}${who ? attachBotBadge(who, failMsg) : failMsg}`, {
             botId, botName, threadId, ...(isGroup ? { isGroup: true } : {}), ...(ctrlChat ? { targetChatId: ctrlChat } : {}),
           });
+          if (!isExternal && ctrlChat === bridge.selfChat && bridge.isSelfChatAway()) {
+            bridge.notifySelf({ title: '任务执行异常', body: failMsg, chatId: ctrlChat, urgent: true });
+          }
         } else {
           const forwardedMedia = await forwardBotMedia(threadId, matched, { chatId: chatCtx?.replyChatId || bridge.selfChat });
           if (forwardedMedia > 0) {
-            if (!isExternal && startedAt >= bridge.lastByeAt) bridge.lastBotReplyAt = bridge.now();
+            if (!isExternal && startedAt >= bridge.lastByeAt && !bridge.isSelfChatAway()) bridge.lastBotReplyAt = bridge.now();
             bridge.saveState();
             if (!isGroup) await maybeWarnHighContext(botId, threadId, chatCtx);
             return;
@@ -787,7 +791,7 @@ export function createTurnTracker(
         const mid = msg.id ? String(msg.id) : null;
         if (!trimmed || (mid && (bridge.deliveredOmbIds.has(mid) || deliveredIntermediateIds.has(mid)))) return true;
         if (pendingIntermediates.some((m) => mid && String(m.id) === mid) || heldIntermediates.some((m) => mid && String(m.id) === mid)) return true;
-        if (msg.kind !== 'widget' && (silentProgress || (bridge.maxIntermediateBubbles > 0 && intermediateBubbleCount >= bridge.maxIntermediateBubbles))) {
+        if (msg.kind !== 'widget' && (isProgressSilenced() || (bridge.maxIntermediateBubbles > 0 && intermediateBubbleCount >= bridge.maxIntermediateBubbles))) {
           heldIntermediates.push(msg);
           return true;
         }
@@ -881,6 +885,48 @@ export function createTurnTracker(
       touchActivity();
       latestActivity = next;
       scheduleProgress();
+    },
+    onSelfChatLeft: () => {
+      if (settled || isExternal || silentProgress) return;
+      if (progressTimer) {
+        clearTimeout(progressTimer);
+        progressTimer = null;
+      }
+      if (intermediateTimer) {
+        clearTimeout(intermediateTimer);
+        intermediateTimer = null;
+      }
+      if (pendingIntermediates.length) {
+        heldIntermediates.push(...pendingIntermediates.splice(0));
+      }
+    },
+    onSelfChatEntered: () => {
+      if (settled || isExternal || silentProgress || waitingForInput) return;
+      if (progressCount >= bridge.maxProgressUpdates || bridge.progressDelayMs <= 0) return;
+      const now = bridge.now();
+      if (now - startedAt < bridge.progressDelayMs) {
+        scheduleProgress();
+        return;
+      }
+      const snapshot = latestActivity || '💭 思考中…';
+      const wasRepeated = Boolean(lastProgressAt && snapshot === lastSentActivity);
+      if (!lastProgressAt || !wasRepeated || (now - lastProgressAt) >= bridge.progressIntervalMs) {
+        lastProgressAt = now;
+        lastSentActivity = snapshot;
+        progressCount += 1;
+        const elapsed = Math.max(1, Math.round((now - startedAt) / 1000));
+        const who = bridge.botPrefix(botId, botName, { isGroup });
+        const progressText = wasRepeated
+          ? `⏳ 仍在处理中（已 ${elapsed}秒）…`
+          : `${snapshot}（已 ${elapsed}秒）`;
+        const targetChatId = chatCtx?.replyChatId || bridge.selfChat;
+        enqueueEmit(() => bridge.say(who ? attachBotBadge(who, progressText) : progressText, {
+          botId, botName, threadId, ...(isGroup ? { isGroup: true } : {}), ...(targetChatId ? { targetChatId } : {}),
+        })).catch(() => {});
+      }
+      if (!settled && progressCount < bridge.maxProgressUpdates) {
+        scheduleProgress();
+      }
     },
     complete,
     dispose,

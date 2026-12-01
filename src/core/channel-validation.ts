@@ -8,10 +8,12 @@ import type {
   DeviceType,
   InboundAttachment,
   InboundChat,
+  InboundDevice,
   InboundEvent,
   InboundMention,
   InboundQuote,
   InboundSender,
+  PresenceState,
 } from '../types.ts';
 import { normalizeForwarded, normalizeLinkCard } from './context-pull.ts';
 
@@ -109,7 +111,7 @@ export function validateIdsAgainstPatterns(
 ): string[] {
   if (!ev || !patterns) return [];
   const errs: string[] = [];
-  if (ev.id && patterns.msgId && !matchIdPattern(patterns.msgId, ev.id)) {
+  if (ev.kind !== 'presence' && ev.id && patterns.msgId && !matchIdPattern(patterns.msgId, ev.id)) {
     errs.push(`id=${JSON.stringify(ev.id)} 不符合 msgId 规范 ${patterns.msgId}`);
   }
   const cid = ev.chat?.id || '';
@@ -125,7 +127,7 @@ export function validateIdsAgainstPatterns(
       errs.push(`私聊会话 chat.id=${JSON.stringify(cid)} 不符合 directChatId 规范 ${patterns.directChatId}`);
     }
   }
-  if (ev.kind !== 'recall' && ev.sender?.id && patterns.userId && !matchIdPattern(patterns.userId, ev.sender.id)) {
+  if (ev.kind !== 'recall' && ev.kind !== 'presence' && ev.sender?.id && patterns.userId && !matchIdPattern(patterns.userId, ev.sender.id)) {
     errs.push(`sender.id=${JSON.stringify(ev.sender.id)} 不符合 userId 规范 ${patterns.userId}`);
   }
   if (ev.replyTo && patterns.msgId && !matchIdPattern(patterns.msgId, ev.replyTo)) {
@@ -276,6 +278,7 @@ export function validateInboundEvent(ev: unknown): { ok: boolean; errors: string
   }
   const rec = ev as AnyRecord;
   const isRecall = rec.kind === 'recall';
+  const isPresence = rec.kind === 'presence';
   if (typeof rec.id !== 'string' || !rec.id.trim() || rec.id === '[object Object]') {
     errors.push('缺少非空字符串类型的 id');
   }
@@ -292,6 +295,11 @@ export function validateInboundEvent(ev: unknown): { ok: boolean; errors: string
   if (isRecall) {
     if (typeof rec.recalledMsgId !== 'string' || !rec.recalledMsgId.trim()) {
       errors.push('撤回事件缺少非空字符串类型的 recalledMsgId');
+    }
+    if (rec.sender != null && typeof rec.sender !== 'object') errors.push('sender 必须为对象');
+  } else if (isPresence) {
+    if (rec.presence !== 'entered' && rec.presence !== 'left') {
+      errors.push('在场事件缺少合法的 presence 状态（应为 entered | left）');
     }
     if (rec.sender != null && typeof rec.sender !== 'object') errors.push('sender 必须为对象');
   } else {
@@ -334,7 +342,7 @@ export function validateInboundEvent(ev: unknown): { ok: boolean; errors: string
 }
 
 const STANDARD_KEYS = new Set([
-  'id', 'kind', 'ts', 'chat', 'sender', 'device', 'text',
+  'id', 'kind', 'ts', 'chat', 'sender', 'device', 'text', 'presence',
   'linkCard', 'card', 'isForwarded', 'forwardedFrom', 'forwarded', 'mergedForward', 'forwardMessages',
   'mentionsMe', 'mentions', 'replyTo', 'quote', 'recalledMsgId', 'attachments',
 ]);
@@ -368,7 +376,7 @@ const STD_ONLY_KEYS_IN_FLAT = new Map<string, string>([
 ]);
 const FLAT_KEYS = new Set([
   'msgId', 'kind', 'type', 'eventType', 'time', 'chatId', 'chatType', 'chatName',
-  'fromId', 'fromName', 'isSelf', 'fromDevice', 'text',
+  'fromId', 'fromName', 'isSelf', 'fromDevice', 'text', 'presence', 'state', 'action',
   'linkCard', 'card', 'isForwarded', 'forwardedFrom', 'forwarded', 'mergedForward', 'forwardMessages',
   'mentionsMe', 'mentions', 'atUserIds', 'atAll',
   'quoteMsgId', 'quote', 'quoteSenderId', 'quoteSenderName', 'quoteIsSelf', 'quoteText', 'quoteTs', 'quoteChatId',
@@ -377,10 +385,10 @@ const FLAT_KEYS = new Set([
 
 function warnUnknownOrMixedKeys(
   r: AnyRecord,
-  mode: 'standard' | 'flat' | 'recall',
+  mode: 'standard' | 'flat' | 'recall' | 'presence',
   onWarning: (msg: string) => void,
 ): void {
-  if (mode === 'recall') return;
+  if (mode === 'recall' || mode === 'presence') return;
   const allowed = mode === 'standard' ? STANDARD_KEYS : FLAT_KEYS;
   const mixedMap = mode === 'standard' ? FLAT_ONLY_KEYS_IN_STD : STD_ONLY_KEYS_IN_FLAT;
   const allowedList = [...allowed];
@@ -544,12 +552,13 @@ export function normalizeInboundEvent(
   const selfStr = coerceId(selfId, 'options.selfId', warn);
   const selfChatStr = coerceId(selfChatId, 'options.selfChatId', warn);
   const isRecall = r.kind === 'recall' || r.type === 'recall' || r.eventType === 'recall';
+  const isPresence = r.kind === 'presence' || r.type === 'presence' || r.eventType === 'presence';
 
   const finalize = (ev: InboundEvent, { explicitIsSelf }: { explicitIsSelf: boolean }): InboundEvent => {
     const checked = validateInboundEvent(ev);
     if (!checked.ok) throw new Error(checked.errors.join('；'));
 
-    if (ev.kind !== 'recall') {
+    if (ev.kind !== 'recall' && ev.kind !== 'presence') {
       if (selfStr) {
         if (ev.sender.isSelf && ev.sender.id !== selfStr) {
           warn(`身份一致性异常：sender.isSelf=true 但 sender.id=${JSON.stringify(ev.sender.id)} != options.selfId=${JSON.stringify(selfStr)}（疑似把 open_id/user_id/昵称传混）`);
@@ -604,6 +613,55 @@ export function normalizeInboundEvent(
       text: '',
     };
     return finalize(ev, { explicitIsSelf });
+  }
+
+  if (isPresence) {
+    const rawState = String(r.presence ?? r.state ?? r.action ?? '').trim().toLowerCase();
+    const presence: PresenceState | '' = (
+      rawState === 'entered' || rawState === 'enter' || rawState === 'focus' || rawState === 'open'
+        ? 'entered'
+        : (rawState === 'left' || rawState === 'leave' || rawState === 'blur' || rawState === 'close' ? 'left' : '')
+    );
+    if (!presence) {
+      throw new Error('在场事件缺少合法状态 state/presence（应为 entered | left）');
+    }
+    const cid = coerceId(rawChat?.id ?? r.chatId ?? selfChatStr, 'chat.id', warn, { required: true });
+    const chatType = resolveChatTypeStrict(
+      rawChat?.type ?? r.chatType ?? (selfChatStr && cid === selfChatStr ? 'self' : undefined),
+      cid,
+      selfChatStr,
+      warn,
+    );
+    const senderId = coerceId(rawSender?.id ?? r.fromId, 'sender.id', warn);
+    const senderName = rawSender?.name ?? r.fromName;
+    const ts = Number(r.ts ?? r.time) || Date.now();
+    const evId = coerceId(r.id ?? r.msgId, 'id', warn) || `presence_${ts}_${presence}`;
+    const dev = (r.device && typeof r.device === 'object' ? r.device : (r.fromDevice && typeof r.fromDevice === 'object' ? r.fromDevice : null)) as AnyRecord | null;
+    const ev: InboundEvent = {
+      id: evId,
+      kind: 'presence',
+      ts,
+      chat: {
+        id: cid,
+        type: chatType,
+        ...((rawChat?.name || r.chatName) ? { name: String(rawChat?.name || r.chatName) } : {}),
+      },
+      sender: {
+        id: senderId || selfStr || '__self__',
+        ...(senderName ? { name: String(senderName) } : {}),
+        isSelf: true,
+      },
+      ...(dev ? {
+        device: {
+          id: String(dev.id ?? ''),
+          type: DEVICE_TYPES.has(String(dev.type)) ? (String(dev.type) as DeviceType) : 'unknown',
+          ...(dev.name ? { name: String(dev.name) } : {}),
+        },
+      } : {}),
+      presence,
+      text: '',
+    };
+    return finalize(ev, { explicitIsSelf: true });
   }
 
   if (rawChat && rawSender) {
@@ -725,6 +783,33 @@ export function createRecallEvent(
       chat: input.chat,
       ...(input.sender ? { sender: input.sender } : {}),
       recalledMsgId: input.recalledMsgId,
+    },
+    { strict: true, ...opts },
+  );
+}
+
+/** 类型安全的自聊在场状态事件构造器（进入/离开自聊页）。 */
+export function createPresenceEvent(
+  input: {
+    id?: string;
+    ts?: number;
+    chat: InboundChat;
+    state: PresenceState;
+    sender?: Partial<InboundSender>;
+    device?: InboundDevice;
+  },
+  opts: NormalizeInboundOptions = {},
+): InboundEvent {
+  const ts = input.ts ?? Date.now();
+  return normalizeInboundEvent(
+    {
+      kind: 'presence',
+      id: input.id || `presence_${ts}_${input.state}`,
+      ts,
+      chat: input.chat,
+      ...(input.sender ? { sender: input.sender } : {}),
+      ...(input.device ? { device: input.device } : {}),
+      presence: input.state,
     },
     { strict: true, ...opts },
   );

@@ -308,6 +308,27 @@ export class WebSimTransport {
       return { ok: true, id: msg.id, chatId: chat.id };
     });
 
+    web.route('POST', '/presence', ({ body }) => {
+      const rawState = String(body.state ?? body.presence ?? '').trim().toLowerCase();
+      if (rawState !== 'entered' && rawState !== 'left') {
+        throw Object.assign(new Error('presence state 必须为 entered 或 left'), { status: 400 });
+      }
+      const chat = resolveSimChat(body.chatId);
+      const devKey = typeof body.device === 'string' && Object.hasOwn(DEVICES, body.device) ? body.device : 'mobile';
+      const device = DEVICES[devKey];
+      onEvent({
+        id: `${this.boot}p${++this.n}`,
+        kind: 'presence',
+        ts: Date.now(),
+        chat: { id: chat.id, type: chat.type, name: chat.name },
+        sender: { id: 'me', name: '我', isSelf: true },
+        device,
+        presence: rawState,
+        text: '',
+      });
+      return { ok: true, chatId: chat.id, presence: rawState };
+    });
+
     web.route('POST', '/recall', ({ body }) => {
       const recalledMsgId = String(body.msgId ?? body.recalledMsgId ?? '').trim();
       if (!recalledMsgId) throw new Error('缺少撤回消息 ID（msgId）');
@@ -463,6 +484,7 @@ export class WebSimTransport {
       notify: true,
       maxChars: 0,
       multiDevice: true,
+      presence: true,
     };
   }
 

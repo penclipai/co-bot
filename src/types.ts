@@ -4,6 +4,8 @@
 
 export type ChatType = 'self' | 'direct' | 'group' | 'system';
 export type DeviceType = 'mobile' | 'desktop' | 'pad' | 'web' | 'unknown';
+export type PresenceState = 'entered' | 'left';
+export type SelfChatPresence = 'unknown' | PresenceState;
 export type CollaboratorPolicy = 'confirm_in_self' | 'auto_readonly';
 export type ChatsMode = 'owner_everywhere' | 'self_only';
 export type ExternalReplyMode = 'inline' | 'draft_first';
@@ -60,6 +62,9 @@ export interface SelfChatConfig {
   resultChars: number;
   longReplyFormat: LongReplyFormat;
   followUpWindowMs: number;
+  presenceLeaveGraceMs: number;
+  presenceEnteredTtlMs: number;
+  presenceFollowUpWindowMs: number;
   hideChiefPrefix: boolean;
   imageBatchMs: number;
   fileRetentionDays: number;
@@ -168,6 +173,7 @@ export interface ChannelCapabilities {
   notify: boolean;
   maxChars: number;
   multiDevice: boolean;
+  presence?: boolean;
 }
 
 export type ChannelCapabilityInput = Partial<ChannelCapabilities>;
@@ -245,12 +251,13 @@ export interface ForwardedBundle {
 
 export interface InboundEvent {
   id: string;
-  kind?: 'message' | 'recall';
+  kind?: 'message' | 'recall' | 'presence';
   ts: number;
   chat: InboundChat;
   sender: InboundSender;
   device?: InboundDevice;
   text: string;
+  presence?: PresenceState;
   linkCard?: LinkCard;
   isForwarded?: boolean;
   forwarded?: ForwardedBundle;

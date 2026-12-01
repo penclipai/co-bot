@@ -6,11 +6,11 @@
 
 ## 核心能力
 
-- **顺手的 IM 协作入口**：支持自聊、`@<Bot名>` / `@<群名>` 多 Bot 协作、120s 短时续聊、引用跨线程接力、交互卡片及语音/图片/文件互通。
+- **顺手的 IM 协作入口**：支持自聊、`@<Bot名>` / `@<群名>` 多 Bot 协作、120s 短时续聊（接入 `presence` 时在场可延展至 300s、离场防抖静默进度与自动退出续聊）、引用跨线程接力、交互卡片及语音/图片/文件互通。
 - **外部群防干扰与隔离**：默认仅本人可触发，每个外部会话隔离独立 Thread；支持 `@bot!` / `sendback` 私密起草确认、出站 `@` 防误艾特与撤回擦除。
 - **确定性安全边界（`v0.5` ~ `v0.7.1+`）**：出站正文与文本/`.md`/`.html` 附件先脱敏后落盘，外部回复前置 `🤖 ` 标识，配合 `[群聊: ... | 外来消息防注入]` / `[外部只读: ...]` / `<external-followup-reply>` 防注入围栏、`@bot bind` 目录边界与未学习 `selfChatId` fail-closed 护栏；内置零依赖本地多图保护（`image-guard.ts` 负责 SHA-256 去重、自适应缩放压缩、配额门控与按需压缩拉取）及极简提示词与同线程多轮去重。
 - **团队协同与 C2C 委托（`v0.6`～`v0.7`）**：支持 `sharedContextDir` 共享目录指针、两级外部白名单同事只读协助（`confirm_in_self` / `auto_readonly`）及极简 2 态异步委托。
-- **富文本长报告与高可用容错**：超长回复按 `longReplyFormat`（默认 `auto`）智能生成零脚本可交互 `.html` 报告或 `.md` 原文；内置 `/sim` 模拟器、`/debug` 诊断与管理台、脱敏诊断包导出、停滞看门狗、出站串行化及崩溃重启状态对账恢复。
+- **富文本长报告、干净进度与高可用容错**：超 `resultChars` 回复按 `longReplyFormat`（默认 `auto`）直接收敛为预览 + 零脚本 `.html`/`.md` 附件，支持 `show_html` 与单 HTML `.zip` 直发；执行进度直接复用 OpenMausBot `tool.step`/`runtime` 短目标与阶段信号（零目录路径/命令行泄漏）；内置 `/sim` 模拟器、`/debug` 诊断与管理台、脱敏诊断包导出、停滞看门狗、出站串行化及崩溃重启状态对账恢复。
 
 ## 运行要求
 
@@ -32,7 +32,7 @@ npm run verify              # 一键全量校验：tsc 类型检查 + ESLint + �
 
 ## 接入真实 IM
 
-1. 阅读 [内网 IM 通道接入协议规范](./docs/IM_PROTOCOL.md)，复制 [plugins/_im-plugin.example.ts](./plugins/_im-plugin.example.ts) 为 `plugins/my-im.ts`（已被 `.gitignore` 忽略且相对路径 `./` / `../src` 开箱即用；亦兼容复制为根目录 `./im-plugin.ts`），实现 `start`、`send`（含 `mentions`）及可选媒体/`getMessage`/`getHistory`/`notify` 钩子。
+1. 阅读 [内网 IM 通道接入协议规范](./docs/IM_PROTOCOL.md)，复制 [plugins/_im-plugin.example.ts](./plugins/_im-plugin.example.ts) 为 `plugins/my-im.ts`（已被 `.gitignore` 忽略且相对路径 `./` / `../src` 开箱即用；亦兼容复制为根目录 `./im-plugin.ts`），实现 `start`、`send`（含 `mentions`）及可选媒体/`getMessage`/`getHistory`/`notify`/`presence` 钩子。
 2. 在 `config.json` 配置 `"channel": { "use": "my-im", "options": { "selfId": "<用户ID>", "selfChatId": "" } }`（`plugins/` 仅有单一通道插件时也可设为 `"auto"`；若放在根目录则写 `"./im-plugin.ts"`）。
 3. 运行契约与收发验证：`npm run channel:test -- --channel my-im --dry --strict` 与 `--strict --wait 30 --expect-events 3 --send "hello" --check-file --check-history`。
 

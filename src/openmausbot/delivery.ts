@@ -832,8 +832,17 @@ export async function deliverBotReply(
   });
 
   if (!proactive && !isExternal && !isPolishDraft && (turnStartedAt === undefined || turnStartedAt >= bridge.lastByeAt)) {
-    bridge.lastBotReplyAt = bridge.now();
-    bridge.focus = { botId, botName, threadId, ...(isGroup ? { isGroup: true } : {}) };
+    if (!bridge.isSelfChatAway()) {
+      bridge.lastBotReplyAt = bridge.now();
+      bridge.focus = { botId, botName, threadId, ...(isGroup ? { isGroup: true } : {}) };
+    } else if (targetChatId === bridge.selfChat) {
+      bridge.notifySelf({
+        title: shownSpeaker || shownName,
+        body: safeTextSummary,
+        chatId: targetChatId,
+        urgent: false,
+      });
+    }
   }
   bridge.saveState();
 

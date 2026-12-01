@@ -108,10 +108,21 @@ export async function handleInboundEvent(bridge: OpenMausBotBridge, ev: InboundE
     bridge.saveState();
   }
 
+  // 在场事件（进入/离开手机端自聊会话）：不进历史与已读消息去重池
+  if (ev.kind === 'presence') {
+    if ((isSelfChat || (bridge.selfChat && chatId === bridge.selfChat)) && (ev.presence === 'entered' || ev.presence === 'left')) {
+      bridge.updateSelfChatPresence(ev.presence, { ts: ev.ts, device: ev.device?.type });
+    }
+    return;
+  }
+
   const mid = String(ev.id);
   if (bridge.isOwnId(chatId, mid)) return;
   if (bridge.hasSeenMsg(chatId, mid)) return;
   bridge.markSeenMsg(chatId, mid);
+  if (ev.kind !== 'recall' && isSelfChat && isSelfSender) {
+    bridge.touchSelfChatPresenceInteraction();
+  }
 
   // 撤回事件：同步从内存上下文窗口、待用附件队列、消息路由、拉取缓存与衍生在途待办擦除
   if (ev.kind === 'recall' && ev.recalledMsgId) {

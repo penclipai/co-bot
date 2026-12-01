@@ -535,8 +535,21 @@
     updateSelectBar();
   }
 
+  let lastReportedPresence = null;
+  function reportSelfPresence(state, keepalive = false) {
+    if (lastReportedPresence === state) return;
+    lastReportedPresence = state;
+    fetch('/presence', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ chatId: 'self', state, device }),
+      ...(keepalive ? { keepalive: true } : {}),
+    }).catch(() => {});
+  }
+
   function switchChat(cid) {
     if (!CHATS[cid] || cid === activeChat) return;
+    const prev = activeChat;
     exitSelectMode();
     activeChat = cid;
     unread[cid] = 0;
@@ -545,6 +558,8 @@
     updateChatChrome();
     renderActiveChat();
     refreshStatus();
+    if (prev === 'self' && cid !== 'self') reportSelfPresence('left');
+    else if (cid === 'self' && !document.hidden) reportSelfPresence('entered');
   }
 
   for (const tab of document.querySelectorAll('#chatTabs .ctab')) {
@@ -780,8 +795,15 @@
   updateChatChrome();
   renderActiveChat();
   refreshStatus();
+  if (activeChat === 'self' && !document.hidden) reportSelfPresence('entered');
   setInterval(() => { if (!document.hidden) refreshStatus(); }, 3000);
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshStatus(); });
+  document.addEventListener('visibilitychange', () => {
+    if (activeChat === 'self') reportSelfPresence(document.hidden ? 'left' : 'entered');
+    if (!document.hidden) refreshStatus();
+  });
+  window.addEventListener('pagehide', () => {
+    if (activeChat === 'self') reportSelfPresence('left', true);
+  });
 
   let replayingHistory = false;
   let replayBuf = [];

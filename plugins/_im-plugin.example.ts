@@ -21,6 +21,7 @@
  */
 import {
   createInboundMessage,
+  createPresenceEvent,
   createRecallEvent,
   decodeScopedChatId,
   defineChannelPlugin,
@@ -63,6 +64,7 @@ export default defineChannelPlugin<CustomImOptions>({
     notify: false,     // 若“自聊消息”无手机推送，实现下方 notify() 后设为 true
     maxChars: 0,       // 单条字符上限，如企微/短信限 2000，0 表示沿用 selfChat.resultChars
     multiDevice: true, // 是否透传手机/桌面多端来源，配合 commandDevices 过滤
+    presence: false,   // 可选：接入自聊进入/离开事件（createPresenceEvent）后改为 true
   },
 
   create(options, ctx) {
@@ -70,6 +72,7 @@ export default defineChannelPlugin<CustomImOptions>({
     void encodeScopedChatId;
     void decodeScopedChatId;
     void createInboundMessage;
+    void createPresenceEvent;
     void createRecallEvent;
 
     return {
@@ -125,6 +128,14 @@ export default defineChannelPlugin<CustomImOptions>({
         //       extra: { fileKey: a.fileKey, aesKey: a.aesKey }, // 仅传给 download()，不会外泄
         //     })),
         //   }, { selfId, selfChatId: options.selfChatId }));
+        // });
+        // // 可选：监听手机端进入/离开自聊页（未接入时保持原有默认行为不变）
+        // ipc.on('self_chat_presence', (raw) => {
+        //   onEvent(createPresenceEvent({
+        //     chat: { id: encodeScopedChatId('self', String(raw.conversationId)), type: 'self' },
+        //     state: raw.entered ? 'entered' : 'left',
+        //     device: { id: String(raw.deviceId || ''), type: 'mobile' },
+        //   }, { selfId: options.selfId, selfChatId: options.selfChatId }));
         // });
         void options;
         void ctx;

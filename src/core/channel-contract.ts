@@ -25,6 +25,7 @@ import type {
 import {
   CHAT_TYPES,
   createInboundMessage,
+  createPresenceEvent,
   createRecallEvent,
   decodeScopedChatId,
   encodeScopedChatId,
@@ -38,6 +39,7 @@ import { isAudioAttachment, redactSecrets } from './chat-context.ts';
 
 export {
   createInboundMessage,
+  createPresenceEvent,
   createRecallEvent,
   decodeScopedChatId,
   encodeScopedChatId,
@@ -91,6 +93,7 @@ const DEFAULT_CAPABILITIES: Readonly<ChannelCapabilities> = Object.freeze({
   notify: false,
   maxChars: 0,
   multiDevice: false,
+  presence: false,
 });
 
 export function clipSummary(text: unknown, max = 120): string {
@@ -130,7 +133,9 @@ export function attachTransportTelemetry<T extends TelemetryTransportLike>(
           hasAttachments: Boolean(ev?.attachments?.length),
           summary: ev?.kind === 'recall'
             ? `recall:${ev?.recalledMsgId || ''}`
-            : clipSummary(ev?.text || (ev?.attachments?.length ? `[附件 x${ev.attachments.length}]` : '')),
+            : (ev?.kind === 'presence'
+              ? `presence:${ev?.presence || ''}`
+              : clipSummary(ev?.text || (ev?.attachments?.length ? `[附件 x${ev.attachments.length}]` : ''))),
         });
       } catch { /* ignore */ }
       return onEvent?.(ev);
@@ -197,6 +202,7 @@ export function normalizeCapabilities(
     notify: src.notify !== undefined ? Boolean(src.notify) : hasNotify,
     maxChars: Math.max(0, Number(src.maxChars ?? DEFAULT_CAPABILITIES.maxChars) || 0),
     multiDevice: src.multiDevice !== undefined ? Boolean(src.multiDevice) : DEFAULT_CAPABILITIES.multiDevice,
+    presence: src.presence !== undefined ? Boolean(src.presence) : DEFAULT_CAPABILITIES.presence,
   };
 }
 
@@ -408,7 +414,9 @@ export class ManagedChannel {
           hasAttachments: Boolean(ev.attachments?.length),
           summary: ev.kind === 'recall'
             ? `recall:${ev.recalledMsgId ?? ''}`
-            : clipSummary(ev.text || (ev.attachments?.length ? `[附件 x${ev.attachments.length}]` : '')),
+            : (ev.kind === 'presence'
+              ? `presence:${ev.presence ?? ''}`
+              : clipSummary(ev.text || (ev.attachments?.length ? `[附件 x${ev.attachments.length}]` : ''))),
         });
         Promise.resolve(this.onEvent?.(ev)).catch((e) => {
           this.logger.error?.(`[channel:${this.name}] 处理入站事件异常：`, e instanceof Error ? e.message : e);

@@ -11,8 +11,8 @@
 1. **返回真实消息 ID 与 ID 护栏**：`send()` 与 `sendFile()` 的 `Promise` 必须解析为通道实际消息 ID；建议在插件声明 `idPatterns` 与 `strictContract: true`，并用 `encodeScopedChatId` 隔离可能撞号的单聊与群聊 ID。
 2. **契约与实时全量体检**：执行 `npm run channel:test -- --channel my-im --strict --wait 30 --expect-events 3 --send "hello" --check-file --check-history --check-notify --check-mentions`（若放根目录则用 `--channel ./im-plugin.ts`；或离线样本回归 `--replay ./samples.json`），核对回显的**字段映射核对表**确认群聊、引用快照、真 `@`、附件、桌面通知与历史翻页均合规。
 3. **离线部署安全与零依赖自检**：在内网打包/CI 或无网关连通环境可执行 `node scripts/check.ts --offline`（等价 `npm run check -- --offline`），校验配置合规性、部署安全基线与源码零三方运行时依赖，并对外部插件做 `--dry` 契约验证。
-4. **可选能力钩子**：按目标平台支持度补充 `quote` 快照、`getMessage` / `getHistory`（配 `capabilities.history: true`；`beforeMsgId` 未命中须返回 `[]` 且不得回退全量第一页）、入站 `recall` 撤回事件、结构化 `mentions` 与 `download` 私有 `att.extra`。
-5. **自聊提醒与诊断台观察**：确认手机端能否收到“自己发给自己”的消息推送（若静默则实现 `notify` 并设 `capabilities.notify: true`）；上线初期在 `/debug` 筛选 `type=contract_warning` 确认零协议告警。
+4. **可选能力钩子**：按目标平台支持度补充 `quote` 快照、`getMessage` / `getHistory`（配 `capabilities.history: true`；`beforeMsgId` 未命中须返回 `[]` 且不得回退全量第一页）、入站 `recall` 撤回事件、结构化 `mentions`、`download` 私有 `att.extra`，以及可选的手机端自聊进入/离开事件（`createPresenceEvent` + `capabilities.presence: true`）。
+5. **自聊提醒与诊断台观察**：确认手机端能否收到“自己发给自己”的消息推送（若静默则实现 `notify` 并设 `capabilities.notify: true`）；上线初期在 `/debug` 筛选 `type=contract_warning` 确认零协议告警，接入 `presence` 时可在 `/debug` 查看 `type=presence` 与 `/api/status` 的 `selfChatPresence`。
 
 ---
 
@@ -33,6 +33,7 @@
 | 群里引用较早消息显示 `[unavailable]` | 超出内存窗口或通道未实现历史接口 | 优先在入站事件填充 `quote` 快照（`msgId` / `senderId` / `senderName` / `text`）做零 RPC 兜底，并按需实现 `getMessage`、`getHistory` 与 `download`。 |
 | 不同群消息/路由互串、雪花 ID 尾数失真或字段混写不触发 | `msgId` 撞号、64 位数字精度丢失或混写标准/扁平字段 | 使用 `createInboundMessage` + `encodeScopedChatId` 构造事件，声明 `idPatterns` 并运行 `npm run channel:test -- --strict`，或在 `/debug` 查看 `type=contract_warning`。 |
 | 提示 `尚未获知 selfChatId` | 首次启动未配置 `selfChatId` 且未收到自聊消息 | 用本人 IM 账号在**自聊窗口**发一条消息，系统会自动学习并持久化到 `data/bridge-state.json`。 |
+| 接入 `presence` 后未生效或频繁切状态 | `chat.type` 未归为 `self`、状态字段不匹配或宽限/TTL 与切屏频率不符 | 确认使用 `createPresenceEvent` 且 `chat.id === selfChatId`；在 `/debug` 观察 `type=presence` 与 `/api/status` `bridge.selfChatPresence`，按需调整 `selfChat.presenceLeaveGraceMs`（默认 `15000`）与 `presenceEnteredTtlMs`（默认 `1200000`）。 |
 
 ---
 

@@ -38,6 +38,9 @@ export const defaults: AppConfig = {
     resultChars: 1500,
     longReplyFormat: 'auto',
     followUpWindowMs: 120_000,
+    presenceLeaveGraceMs: 15_000,
+    presenceEnteredTtlMs: 20 * 60_000,
+    presenceFollowUpWindowMs: 5 * 60_000,
     hideChiefPrefix: false,
     imageBatchMs: 1500,
     fileRetentionDays: 7,
@@ -227,28 +230,20 @@ export function validateConfig(rawConfig: unknown = {}): { ok: boolean; errors: 
     }
   }
 
-  if (selfChat?.turnStallMs !== undefined) {
-    const ms = selfChat.turnStallMs;
-    if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) {
-      errors.push(`selfChat.turnStallMs 必须为非负数字，当前为「${String(ms)}」`);
-    }
-  }
-  if (selfChat?.turnTimeoutMs !== undefined) {
-    const ms = selfChat.turnTimeoutMs;
-    if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) {
-      errors.push(`selfChat.turnTimeoutMs 必须为非负数字，当前为「${String(ms)}」`);
-    }
-  }
-  if (selfChat?.cardTtlMs !== undefined) {
-    const ms = selfChat.cardTtlMs;
-    if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) {
-      errors.push(`selfChat.cardTtlMs 必须为非负数字，当前为「${String(ms)}」`);
-    }
-  }
-  if (selfChat?.queueTtlMs !== undefined) {
-    const ms = selfChat.queueTtlMs;
-    if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) {
-      errors.push(`selfChat.queueTtlMs 必须为非负数字，当前为「${String(ms)}」`);
+  for (const key of [
+    'turnStallMs',
+    'turnTimeoutMs',
+    'cardTtlMs',
+    'queueTtlMs',
+    'presenceLeaveGraceMs',
+    'presenceEnteredTtlMs',
+    'presenceFollowUpWindowMs',
+  ] as const) {
+    if (selfChat?.[key] !== undefined) {
+      const ms = selfChat[key];
+      if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) {
+        errors.push(`selfChat.${key} 必须为非负数字，当前为「${String(ms)}」`);
+      }
     }
   }
 

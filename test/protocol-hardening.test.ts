@@ -10,6 +10,7 @@ import { APP_ROOT } from '../src/config.ts';
 import { runChannelContractTest } from '../scripts/channel-test.ts';
 import {
   createInboundMessage,
+  createPresenceEvent,
   createRecallEvent,
   decodeScopedChatId,
   defineChannelPlugin,
@@ -188,6 +189,41 @@ test('protocol hardening: fail-fast ID/type checks, mixed keys, snowflake number
   });
   assert.equal(recallBuilt.kind, 'recall');
   assert.equal(recallBuilt.recalledMsgId, 'b_1');
+
+  const presStd = createPresenceEvent({
+    chat: { id: 'self:me', type: 'self' },
+    state: 'entered',
+    device: { id: 'dev_1', type: 'mobile' },
+  }, { selfId: 'u_me', selfChatId: 'self:me' });
+  assert.equal(presStd.kind, 'presence');
+  assert.equal(presStd.presence, 'entered');
+  assert.equal(presStd.device?.type, 'mobile');
+
+  const presFlatEnter = normalizeInboundEvent({
+    type: 'presence',
+    chatId: 'self:me',
+    state: 'enter',
+  }, { selfId: 'u_me', selfChatId: 'self:me', strict: true });
+  assert.equal(presFlatEnter.kind, 'presence');
+  assert.equal(presFlatEnter.presence, 'entered');
+  assert.equal(presFlatEnter.chat.type, 'self');
+
+  const presFlatLeave = normalizeInboundEvent({
+    kind: 'presence',
+    chat: { id: 'self:me', type: 'self' },
+    action: 'blur',
+  }, { strict: true });
+  assert.equal(presFlatLeave.kind, 'presence');
+  assert.equal(presFlatLeave.presence, 'left');
+
+  assert.throws(() => normalizeInboundEvent({
+    kind: 'presence',
+    chat: { id: 'self:me', type: 'self' },
+    presence: 'typing',
+  }), /entered \| left/);
+
+  const strictPatterns = { userId: /^u_/, chatId: /^self:/, msgId: /^m_/ };
+  assert.deepEqual(validateIdsAgainstPatterns(presStd, strictPatterns), []);
 
   // Pattern enforcement
   const patterns = {

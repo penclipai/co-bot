@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { clip, pruneExpiredFiles } from '../format.ts';
+import type { PresenceState, SelfChatPresence } from '../types.ts';
 import type { OpenMausBotBridge } from './bridge.ts';
 import { formatOmbError } from './cards.ts';
 import { reconcilePendingCards } from './inbox.ts';
@@ -89,6 +90,7 @@ export function buildBridgeStatus(bridge: OpenMausBotBridge) {
     queuedItems,
     pendingCards: bridge.pendingCards.size,
     stickyActive: bridge.isStickyActive(),
+    selfChatPresence: bridge.getSelfChatPresence(),
     botName: bridge.botName,
     focus: bridge.focus
       ? { ...bridge.focus, botName: bridge.displayBotName(bridge.focus.botId, bridge.focus.botName, { isGroup: Boolean(bridge.focus.isGroup) }) }
@@ -140,6 +142,7 @@ function resumeInFlightTurns(bridge: OpenMausBotBridge): void {
 function clearLifecycleTimersAndSse(bridge: OpenMausBotBridge): void {
   bridge.sseAc?.abort();
   bridge.sseAc = null;
+  bridge.clearPresenceTimers();
   if (bridge.quietTimer) {
     clearInterval(bridge.quietTimer);
     bridge.quietTimer = null;
@@ -257,4 +260,81 @@ export async function stopBridgeLifecycle(bridge: OpenMausBotBridge): Promise<vo
   bridge.flushState();
   await bridge.sseTask?.catch(() => {});
   await bridge.transport.stop?.();
+}
+
+/** 读取自聊当前在场状态；若 `entered` 超过 TTL 且无新交互则自动衰减为 `unknown`。 */
+export function getBridgeSelfChatPresence(bridge: OpenMausBotBridge): SelfChatPresence {
+  if (
+    bridge.selfChatPresence === 'entered'
+    && bridge.presenceEnteredTtlMs > 0
+    && bridge.selfChatPresenceAt > 0
+    && (bridge.now() - bridge.selfChatPresenceAt) > bridge.presenceEnteredTtlMs
+  ) {
+    bridge.selfChatPresence = 'unknown';
+    bridge.selfChatPresenceRaw = 'unknown';
+  }
+  return bridge.selfChatPresence;
+}
+
+/** 自聊收到本人消息时刷新已接入通道的在场时间并取消离开防抖；未接入通道保持 `unknown`。 */
+export function touchBridgeSelfChatPresence(bridge: OpenMausBotBridge): void {
+  if (bridge.selfChatPresenceRaw === 'unknown') return;
+  bridge.clearPresenceTimers();
+  bridge.selfChatPresenceRaw = 'entered';
+  bridge.selfChatPresence = 'entered';
+  bridge.selfChatPresenceAt = bridge.now();
+}
+
+/** 更新自聊进入/离开在场状态，带离开防抖、静默退出续聊及活动轮次同步。 */
+export function updateBridgeSelfChatPresence(
+  bridge: OpenMausBotBridge,
+  state: PresenceState,
+  opts?: { ts?: number; device?: string },
+): void {
+  const prevEffective = getBridgeSelfChatPresence(bridge);
+  const now = bridge.now();
+  bridge.clearPresenceTimers();
+
+  if (state === 'entered') {
+    bridge.selfChatPresenceRaw = 'entered';
+    bridge.selfChatPresence = 'entered';
+    bridge.selfChatPresenceAt = now;
+    bridge.emitTelemetry('presence', {
+      chatId: bridge.selfChat || null,
+      summary: `entered${opts?.device ? ` (${opts.device})` : ''}`,
+    });
+    if (prevEffective === 'left') {
+      for (const turn of bridge.activeTurns.values()) {
+        if (!turn.chatCtx?.isExternal) turn.onSelfChatEntered?.();
+      }
+    }
+    return;
+  }
+
+  bridge.selfChatPresenceRaw = 'left';
+  bridge.selfChatPresenceAt = now;
+  const applyLeave = (): void => {
+    if (bridge.isStopped || bridge.selfChatPresenceRaw !== 'left') return;
+    bridge.selfChatPresence = 'left';
+    bridge.emitTelemetry('presence', {
+      chatId: bridge.selfChat || null,
+      summary: `left${opts?.device ? ` (${opts.device})` : ''}`,
+    });
+    if (bridge.lastBotReplyAt > 0) {
+      bridge.lastBotReplyAt = 0;
+      bridge.saveState();
+    }
+    for (const turn of bridge.activeTurns.values()) {
+      if (!turn.chatCtx?.isExternal) turn.onSelfChatLeft?.();
+    }
+  };
+  if (bridge.presenceLeaveGraceMs <= 0) {
+    applyLeave();
+    return;
+  }
+  bridge.presenceLeaveTimer = setTimeout(() => {
+    bridge.presenceLeaveTimer = null;
+    applyLeave();
+  }, bridge.presenceLeaveGraceMs);
+  bridge.presenceLeaveTimer.unref?.();
 }

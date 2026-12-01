@@ -573,6 +573,8 @@ export interface TurnTrackerHandle {
   addSteeredRequest?: (reqMsgId: string | null, sendId?: string | null) => void;
   onMessage: (msg: OmbMessage) => boolean;
   onRuntimeEvent?: (event: OmbRuntimeEvent) => void;
+  onSelfChatLeft?: () => void;
+  onSelfChatEntered?: () => void;
   complete: (jobState?: string | null) => Promise<void>;
   dispose: () => void;
   markStopped: () => void;
@@ -755,6 +757,9 @@ export interface BridgeOptions {
   resultChars?: number;
   longReplyFormat?: LongReplyFormat;
   followUpWindowMs?: number;
+  presenceLeaveGraceMs?: number;
+  presenceEnteredTtlMs?: number;
+  presenceFollowUpWindowMs?: number;
   hideChiefPrefix?: boolean;
   imageBatchMs?: number;
   fileRetentionDays?: number;

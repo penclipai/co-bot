@@ -8,9 +8,18 @@ import { SharedContextManager } from '../core/shared-context.ts';
 import { clip } from '../format.ts';
 import type {
   ChannelAction, ChannelCapabilities, ChatType, ChatsConfig, ChatsMode,
-  ImagesConfig, InboundAttachment, InboundEvent, LongReplyFormat, ProjectConfig, ProjectRef, QuietHoursConfig, TelemetryEvent,
+  ImagesConfig, InboundAttachment, InboundEvent, LongReplyFormat, PresenceState,
+  ProjectConfig, ProjectRef, QuietHoursConfig, SelfChatPresence, TelemetryEvent,
 } from '../types.ts';
-import { buildBridgeStatus, startBridgeLifecycle, stopBridgeLifecycle, syncBridgeQuietTimer } from './bridge-lifecycle.ts';
+import {
+  buildBridgeStatus,
+  getBridgeSelfChatPresence,
+  startBridgeLifecycle,
+  stopBridgeLifecycle,
+  syncBridgeQuietTimer,
+  touchBridgeSelfChatPresence,
+  updateBridgeSelfChatPresence,
+} from './bridge-lifecycle.ts';
 import { extractCardInfo } from './cards.ts';
 import {
   buildExternalSummaryPrompt, cancelSendBack, checkPendingReminders, compactExternalChat,
@@ -91,6 +100,9 @@ export class OpenMausBotBridge {
   resultChars: number;
   longReplyFormat: LongReplyFormat;
   followUpWindowMs: number;
+  presenceLeaveGraceMs: number;
+  presenceEnteredTtlMs: number;
+  presenceFollowUpWindowMs: number;
   hideChiefPrefix: boolean;
   imageBatchMs: number;
   fileRetentionDays: number;
@@ -166,6 +178,10 @@ export class OpenMausBotBridge {
   chiefBotId: string | null = null;
   lastBotReplyAt = 0;
   lastByeAt = 0;
+  selfChatPresence: SelfChatPresence = 'unknown';
+  selfChatPresenceRaw: SelfChatPresence = 'unknown';
+  selfChatPresenceAt = 0;
+  presenceLeaveTimer: ReturnType<typeof setTimeout> | null = null;
   quietQueue: QuietQueueItem[] = [];
   quietTimer: ReturnType<typeof setInterval> | null = null;
   cleanupTimer: ReturnType<typeof setInterval> | null = null;
@@ -221,6 +237,9 @@ export class OpenMausBotBridge {
     resultChars = 1500,
     longReplyFormat = 'auto',
     followUpWindowMs = 120_000,
+    presenceLeaveGraceMs = 15_000,
+    presenceEnteredTtlMs = 20 * 60_000,
+    presenceFollowUpWindowMs = 5 * 60_000,
     hideChiefPrefix = false,
     imageBatchMs = 1500,
     fileRetentionDays = 7,
@@ -271,6 +290,9 @@ export class OpenMausBotBridge {
     this.resultChars = resultChars;
     this.longReplyFormat = (['auto', 'html', 'md', 'both'].includes(String(longReplyFormat)) ? longReplyFormat : 'auto') as LongReplyFormat;
     this.followUpWindowMs = followUpWindowMs;
+    this.presenceLeaveGraceMs = Math.max(0, Number(presenceLeaveGraceMs ?? 15_000) || 0);
+    this.presenceEnteredTtlMs = Math.max(0, Number(presenceEnteredTtlMs ?? 20 * 60_000) || 0);
+    this.presenceFollowUpWindowMs = Math.max(0, Number(presenceFollowUpWindowMs ?? 5 * 60_000) || 0);
     this.hideChiefPrefix = hideChiefPrefix;
     this.imageBatchMs = imageBatchMs;
     this.fileRetentionDays = fileRetentionDays;
@@ -436,12 +458,29 @@ export class OpenMausBotBridge {
     this.pendingMediaTarget = null;
   }
 
+  clearPresenceTimers(): void {
+    if (this.presenceLeaveTimer) {
+      clearTimeout(this.presenceLeaveTimer);
+      this.presenceLeaveTimer = null;
+    }
+  }
+
+  getSelfChatPresence(): SelfChatPresence { return getBridgeSelfChatPresence(this); }
+  isSelfChatActive(): boolean { return this.getSelfChatPresence() === 'entered'; }
+  isSelfChatAway(): boolean { return this.getSelfChatPresence() === 'left'; }
+  touchSelfChatPresenceInteraction(): void { touchBridgeSelfChatPresence(this); }
+  updateSelfChatPresence(state: PresenceState, opts?: { ts?: number; device?: string }): void { updateBridgeSelfChatPresence(this, state, opts); }
+
   isStickyActive(): boolean {
+    if (this.isSelfChatAway()) return false;
+    const effectiveWindowMs = this.isSelfChatActive()
+      ? Math.max(this.followUpWindowMs, this.presenceFollowUpWindowMs)
+      : this.followUpWindowMs;
     return Boolean(
-      this.followUpWindowMs > 0
+      effectiveWindowMs > 0
       && this.focus?.botId
       && this.lastBotReplyAt > 0
-      && (this.now() - this.lastBotReplyAt) <= this.followUpWindowMs,
+      && (this.now() - this.lastBotReplyAt) <= effectiveWindowMs,
     );
   }
 
@@ -655,6 +694,7 @@ export class OpenMausBotBridge {
   }
 
   notifySelf({ title, body, chatId, urgent = false }: { title?: string; body?: string; chatId?: string; urgent?: boolean } = {}): void {
+    if (this.isSelfChatActive()) return;
     if (typeof this.transport?.notify !== 'function') return;
     Promise.resolve(this.transport.notify({
       title: title || this.botName || 'co-bot',

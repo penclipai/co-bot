@@ -50,11 +50,11 @@ flowchart TB
 | `v0.6` | 共享上下文与外部协作者 | `sharedContextDir` 非阻塞 `git pull --ff-only` 目录指针；2 档外部白名单只读护栏（`confirm_in_self` / `auto_readonly`） |
 | `v0.7` | C2C 互通、动态上下文与插件扩展 | `[cobot:req]`/`[cobot:res]` 2 态委托；`plugins/` 扩展；统一转发摘要+`/api/context/history` 按需翻页、`@同事` 追问确认与一次性私密回流；[IM 接入协议规范](./IM_PROTOCOL.md) 与单文件千行约束 |
 | `v0.7.1` | 协调者完备性闭环与安全加固 | `#N` 统一收件箱与裸回复碰撞保护、完整重启持久化（含 `pull-grants.json` 与卡片启动对账）、`@bot quiet`、外群截图精确可达与自聊跨群索引、`passiveMentionAlert`、`collaboratorBot` fail-closed、C2C `res` 来源校验、全链路 `recall` 擦除（详见 [FORMAL_COMPLETENESS.md](./FORMAL_COMPLETENESS.md)） |
-| `v0.7.1+` | 生产级高可用状态机与富文本长报告 | 在途 SSE 突发状态/已投递媒体/排队与插队记录持久化（`activeBursts`、`deliveredMedia`、`queuedByThread`、`steeredReqIds`）、启动 `sseReady` 屏障、关停即时落盘与出站 FIFO 串行化；`selfChatId` 未学习 fail-closed 与跨群解绑隔离；`@同事` 追问来源与 `<external-followup-reply untrusted="true">` + `STRICT_READONLY` 沙箱；`longReplyFormat: "auto"` 零脚本 `.html` 报告与防截断拆表/先脱敏后落盘；零依赖多图保护（`image-guard.ts`：SHA-256 去重、跨平台缩放压缩、可读性保护、预算门控与按需取图压缩）；极简上下文与网关自动补全（纯展示姓名、`&chat=<群名>` 重名消歧、`&ref=<N>`、`&file=<文件名>` 反查与同线程多轮去重）；内置 `verify-cobot` 与 `formal-verify-cobot` 技能 |
+| `v0.7.1+` | 生产级高可用状态机与富文本长报告 | 在途 SSE 突发状态/已投递媒体/排队与插队记录持久化（`activeBursts`、`deliveredMedia`、`queuedByThread`、`steeredReqIds`）、启动 `sseReady` 屏障、关停即时落盘与出站 FIFO 串行化；`selfChatId` 未学习 fail-closed 与跨群解绑隔离；`@同事` 追问来源与 `<external-followup-reply untrusted="true">` + `STRICT_READONLY` 沙箱；单阈值 `resultChars` 收口（移除软拆分）+ 零脚本 `.html` 报告 + `show_html`/单 HTML `.zip` 直发；OpenMausBot `tool.step`/`runtime` 去路径进度提示；按需激活的自聊在场感知状态机（`kind: 'presence'` 离场静默、在场延展续聊与通知去重）；零依赖多图保护（`image-guard.ts`）与极简上下文网关自动补全；内置 `verify-cobot` 与 `formal-verify-cobot` 技能 |
 
 ### 下一阶段方向（`v0.8+`，按真机与团队实测反馈推进）
 
-- **真实 IM 真机闭环**：完成目标 IM 通道插件（`plugins/<name>.ts` 或根目录 `im-plugin.ts`）接入与移动端自发消息提醒（`notify`）验收，根据真实群聊噪音校准默认降噪策略。
+- **真实 IM 真机闭环**：完成目标 IM 通道插件（`plugins/<name>.ts` 或根目录 `im-plugin.ts`）接入与移动端自发消息提醒（`notify`）、自聊在场监听（`presence`）验收，根据真实群聊噪音校准默认降噪策略。
 - **团队试点微调**：先在 2 人范围试运行 `sharedContextDir`、`collaborators` 与 `@bot delegate`，按需补充内网专用脱敏规则或适配特定 IM 字数上限。
 - **独立机器人号切换（可选）**：待目标 IM 开放独立 Bot 身份后，通过通道插件配置切换并置空 `externalBotPrefix`。
 
