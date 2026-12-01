@@ -36,7 +36,6 @@ export const defaults: AppConfig = {
     },
     markdown: true,
     resultChars: 1500,
-    softSplitChars: 2800,
     longReplyFormat: 'auto',
     followUpWindowMs: 120_000,
     hideChiefPrefix: false,

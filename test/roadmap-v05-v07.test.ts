@@ -171,7 +171,7 @@ test('Step 1 (v0.5): security redaction on text & attachments, external 🤖 pre
         transport: 'sim',
         web: { host: '127.0.0.1', port: 0 },
         openmausbot: { url: 'http://127.0.0.1:8799', autoStart: false, syncChiefIdentity: false },
-        selfChat: { trigger: '@bot', fileRetentionDays: 0, stateSaveDebounceMs: 0, resultChars: 1200, softSplitChars: 1200 },
+        selfChat: { trigger: '@bot', fileRetentionDays: 0, stateSaveDebounceMs: 0, resultChars: 1200 },
         chats: { mode: 'owner_everywhere', externalReplyMode: 'inline', externalBotPrefix: '🤖 ' },
         dataDir: tmpDir,
       } as RawConfig,

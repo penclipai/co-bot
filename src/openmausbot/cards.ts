@@ -1,10 +1,19 @@
 import { clip } from '../format.ts';
 import type { ChannelAction } from '../types.ts';
-import type { NormalizedCardQuestion, OmbCardQuestion, OmbHttpError, OmbMessage } from './types.ts';
+import type {
+  NormalizedCardQuestion,
+  OmbCardQuestion,
+  OmbHttpError,
+  OmbMessage,
+  OmbRuntimeEvent,
+  OmbToolStep,
+} from './types.ts';
 
 const SIMPLE_ALLOW_RE = /^(ok|okay|yes|y|allow|allow once|always|always allow|apply|approve|save|confirm|create|deny|no|cancel|reject|允许|仅此一次|总是允许|应用|保存|确认|拒绝|取消)$/i;
 const GENERIC_SPOKEN_RE = /^(?:running(?: a)? command|reading(?: a)? file|reading files?|searching(?: code| files?)?|editing(?: a)? file|writing(?: a)? file|checking|inspecting|analyzing|fetching|running tests?|executing|updating(?: a)? file|modifying(?: a)? file|thinking|working|正在执行命令|正在读取文件|正在搜索代码|正在修改文件|正在写入文件|正在处理)\.?$/i;
-const NOISY_COMMAND_SPOKEN_RE = /[\\/`]|(?:^|\s)--?[a-z0-9][a-z0-9-]*\b|&&|\|\||\b(?:npm|pnpm|yarn|node|npx|git|rg|grep|awk|sed|cat|ls|dir|cd|pwd|curl|wget|tsc|eslint|pytest|python|pwsh|powershell|bash|sh)\b|\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b|^(?:running|calling|invoking|using|executing)\s+[a-z0-9_.:-]+$/i;
+const NOISY_COMMAND_SPOKEN_RE = /[\\/`]|(?:^|\s)--?[a-z0-9][a-z0-9-]*\b|&&|\|\||https?:\/\/|\b127\.0\.0\.1\b|\blocalhost:\d+|\b[A-Za-z]:[\\/]|\b(?:Get|Set|New|Remove|Invoke|Select|Test|Out|Write|Read|Start|Stop)-[A-Z][a-zA-Z]+\b|\b(?:npm|pnpm|yarn|node|npx|git|rg|grep|awk|sed|cat|ls|dir|cd|pwd|curl|wget|tsc|eslint|pytest|python|pwsh|powershell|bash|sh)\b|\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b|^(?:running|calling|invoking|using|executing)\b/i;
+const SYSTEM_NOTICE_TOOL_RE = /^(?:notice|recovery|auto-approved|error):|^retrying\b|^waiting on your\b|^answered\b/i;
+const LOOKS_LIKE_COMMAND_RE = /[\s\\/|`"'<>;]|&&|\|\||(?:^|[\s(])[A-Za-z]:|(?:^|\s)--?[a-z0-9]|^(?:powershell|pwsh|cmd|bash|sh|zsh|node|npm|pnpm|yarn|npx|git|python3?|rg|grep|curl|wget|tsc|eslint|pytest|ls|dir|cat|cd)(?:\.exe)?(?:\s|$)/i;
 
 const CHOICE_DIGIT_MAP: Record<string, number> = {
   '1': 1, '2': 2, '3': 3, '4': 4, '5': 5, '6': 6, '7': 7, '8': 8, '9': 9,
@@ -74,11 +83,13 @@ const TOOL_LABELS: Record<string, string> = {
   terminal: '执行命令',
   powershell: '执行命令',
   pwsh: '执行命令',
+  computer_exec: '执行命令',
   read: '读取文件',
   read_file: '读取文件',
   read_many_files: '读取文件',
   read_multiple_files: '读取文件',
   view_file: '读取文件',
+  open_file: '读取文件',
   grep: '搜索代码',
   grep_search: '搜索代码',
   ripgrep: '搜索代码',
@@ -99,14 +110,33 @@ const TOOL_LABELS: Record<string, string> = {
   apply_patch: '修改文件',
   replace_file_content: '修改文件',
   multi_replace_file_content: '修改文件',
+  str_replace: '修改文件',
+  multiedit: '修改文件',
   write: '写入文件',
   write_file: '写入文件',
   write_to_file: '写入文件',
   create_file: '写入文件',
   webfetch: '抓取网页',
   fetch: '抓取网页',
+  web_fetch: '抓取网页',
+  fetch_url: '抓取网页',
+  read_page: '抓取网页',
+  open_url: '打开网页',
+  screenshot: '查看屏幕',
   websearch: '联网搜索',
+  web_search: '联网搜索',
   search_web: '联网搜索',
+  show_html: '生成页面',
+  agents_show_html: '生成页面',
+  update_html: '更新页面',
+  agents_update_html: '更新页面',
+  show_widget: '生成组件',
+  agents_show_widget: '生成组件',
+  update_widget: '更新组件',
+  agents_update_widget: '更新组件',
+  ask_bot: '询问队友',
+  delegate_bot: '移交任务',
+  burst: '并行处理',
   ask_user: '等待你确认',
 };
 
@@ -122,14 +152,94 @@ export function usageBar(pct: number, width = 6): string {
   return '█'.repeat(filled) + '░'.repeat(width - filled);
 }
 
-function toolLabel(rawName: unknown): { label: string; mapped: boolean } {
+function stripControlChars(raw: string): string {
+  let out = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    out += code < 0x20 || code === 0x7f ? ' ' : raw[i];
+  }
+  return out.replace(/\s+/g, ' ').trim();
+}
+
+function cleanStepTarget(activity: string, rawTarget: string): string {
+  const cleaned = stripControlChars(rawTarget);
+  if (!cleaned) return '';
+  if (activity === 'read' || activity === 'write' || activity === 'edit') {
+    const name = cleaned.replace(/[\\/]+$/, '').split(/[\\/]/).pop() ?? '';
+    if (!name || name === '.' || name === '..') return '';
+    return clip(name, 32);
+  }
+  if (activity === 'fetch') {
+    if (/^https?:\/\//i.test(cleaned)) {
+      try {
+        const host = new URL(cleaned).hostname.replace(/^www\./i, '');
+        return host ? clip(host, 32) : '';
+      } catch {
+        return '';
+      }
+    }
+    if (/[\\/\s]/.test(cleaned)) return '';
+    return clip(cleaned, 32);
+  }
+  if (activity === 'command') {
+    if (/(?:^|\s)[A-Za-z]:[\\/]/.test(cleaned) || /(?:^|\s)[/\\]/.test(cleaned) || /\.\.[\\/]/.test(cleaned) || /&&|\|\||[;|`]/.test(cleaned)) {
+      return '';
+    }
+    return clip(cleaned, 32);
+  }
+  if (activity === 'web') {
+    const query = cleaned.replace(/^["'“”「」]+|["'“”「」]+$/g, '').trim();
+    return query ? clip(query, 28) : '';
+  }
+  return '';
+}
+
+function formatToolStep(step: OmbToolStep | null | undefined): { text: string; hasTarget: boolean } {
+  const activity = String(step?.activity ?? '').trim().toLowerCase();
+  if (!activity) return { text: '', hasTarget: false };
+  const target = cleanStepTarget(activity, String(step?.target ?? step?.file ?? ''));
+  switch (activity) {
+    case 'thinking':
+      return { text: '💭 思考中…', hasTarget: false };
+    case 'reply':
+      return { text: '✍️ 正在撰写回复…', hasTarget: false };
+    case 'summarizing':
+      return { text: '⏳ 正在整理上下文…', hasTarget: false };
+    case 'command':
+      return target ? { text: `⚙️ 正在运行 ${target}…`, hasTarget: true } : { text: '⚙️ 正在执行命令…', hasTarget: false };
+    case 'read':
+      return target ? { text: `⚙️ 正在读取 ${target}…`, hasTarget: true } : { text: '⚙️ 正在读取文件…', hasTarget: false };
+    case 'write':
+      return target ? { text: `⚙️ 正在写入 ${target}…`, hasTarget: true } : { text: '⚙️ 正在写入文件…', hasTarget: false };
+    case 'edit':
+      return target ? { text: `⚙️ 正在编辑 ${target}…`, hasTarget: true } : { text: '⚙️ 正在修改文件…', hasTarget: false };
+    case 'web':
+      return target ? { text: `⚙️ 正在搜索网页「${target}」…`, hasTarget: true } : { text: '⚙️ 正在联网搜索…', hasTarget: false };
+    case 'fetch':
+      return target ? { text: `⚙️ 正在阅读 ${target}…`, hasTarget: true } : { text: '⚙️ 正在抓取网页…', hasTarget: false };
+    case 'search':
+      return { text: '⚙️ 正在搜索代码…', hasTarget: false };
+    default:
+      return { text: '', hasTarget: false };
+  }
+}
+
+/** 判断工具活动名称是否属于 OpenMausBot 系统状态提示（如 notice/recovery/retrying）。 */
+export function isSystemNoticeToolName(rawName: unknown): boolean {
   const raw = String(rawName ?? '').trim();
-  if (!raw) return { label: '', mapped: false };
+  return Boolean(raw && SYSTEM_NOTICE_TOOL_RE.test(raw));
+}
+
+function toolLabel(rawName: unknown): string {
+  const raw = String(rawName ?? '').trim();
+  if (!raw) return '';
   const low = raw.toLowerCase();
-  if (TOOL_LABELS[low]) return { label: TOOL_LABELS[low], mapped: true };
-  if (/^(browser_|playwright_)/.test(low)) return { label: '操作浏览器', mapped: true };
-  if (/^(?:mcp[_:.]|tools?[_:.])|^[a-z0-9]+_[a-z0-9_]+$/i.test(raw)) return { label: '处理中', mapped: true };
-  return { label: raw, mapped: false };
+  const strippedLow = raw.replace(/^mcp__[^_]+__/i, '').trim().toLowerCase();
+  if (TOOL_LABELS[low]) return TOOL_LABELS[low];
+  if (TOOL_LABELS[strippedLow]) return TOOL_LABELS[strippedLow];
+  if (/^(?:browser_|playwright_)/.test(strippedLow)) return '操作浏览器';
+  if (LOOKS_LIKE_COMMAND_RE.test(raw)) return '执行命令';
+  return '处理中';
 }
 
 function sanitizeActivitySpoken(rawSpoken: string): string {
@@ -138,15 +248,53 @@ function sanitizeActivitySpoken(rawSpoken: string): string {
   return s;
 }
 
-/** 将 OpenMausBot 工具活动消息格式化为去噪后的中文进度摘要。 */
+/** 将 OpenMausBot 工具活动消息格式化为去噪后的中文进度摘要（优先复用 tool.step）。 */
 export function formatActivity(msg: OmbMessage | null | undefined): string {
-  const { label, mapped } = toolLabel(msg?.tool?.name);
+  const stepRes = formatToolStep(msg?.tool?.step);
   const spoken = sanitizeActivitySpoken(String(msg?.tool?.spoken ?? ''));
-  const verb = mapped ? `正在${label}` : (label ? `正在调用 ${label}` : '');
-  if (spoken && verb) return `⚙️ ${verb}（${clip(spoken, 40)}）…`;
+  if (stepRes.text) {
+    if (!stepRes.hasTarget && spoken && stepRes.text.startsWith('⚙️ ') && stepRes.text.endsWith('…')) {
+      return `${stepRes.text.slice(0, -1)}（${clip(spoken, 40)}）…`;
+    }
+    return stepRes.text;
+  }
+
+  const rawName = String(msg?.tool?.name ?? '').trim();
+  if (/^retrying\b/i.test(rawName)) return '🔄 正在重试…';
+  if (/^waiting on your\b/i.test(rawName)) return '⏳ 等待你确认…';
+  if (/^(?:notice|recovery|auto-approved|error):/i.test(rawName)) return '⏳ 还在处理中…';
+
+  const label = toolLabel(rawName);
+  if (spoken && label) return `⚙️ 正在${label}（${clip(spoken, 40)}）…`;
   if (spoken) return `⚙️ ${clip(spoken, 50)}…`;
-  if (verb) return `⚙️ ${verb}…`;
+  if (label) return `⚙️ 正在${label}…`;
   return '⏳ 还在处理中…';
+}
+
+/** 将 OpenMausBot SSE `runtime` 阶段事件格式化为中文进度摘要，无关事件返回空串。 */
+export function formatRuntimeActivity(event: OmbRuntimeEvent | null | undefined): string {
+  switch (event?.type) {
+    case 'turn.started':
+      return '💭 思考中…';
+    case 'item.started':
+      if (event.itemType === 'reasoning') return '💭 思考中…';
+      if (event.itemType === 'tool') return formatActivity({ tool: { name: event.title, step: event.step } });
+      return '';
+    case 'item.updated':
+      return event.itemType === 'reasoning' ? '💭 思考中…' : '';
+    case 'item.completed':
+      return event.itemType === 'tool' ? '💭 思考中…' : '';
+    case 'content.delta':
+      if (event.streamKind === 'reasoning_text') return '💭 思考中…';
+      if (event.streamKind === 'assistant_text') return '✍️ 正在撰写回复…';
+      return '';
+    case 'turn.retrying':
+      return '🔄 正在重试…';
+    case 'context.compacted':
+      return '⏳ 正在整理上下文…';
+    default:
+      return '';
+  }
 }
 
 /** 格式化 /goal 运行中的进度摘要。 */

@@ -26,7 +26,7 @@ Each feature file begins with an H1 title and a one-paragraph overview, followed
 
 ## Features
 
-- [Self-chat & long-reply attachments](./self-chat-and-long-reply.md) covers sticky conversation follow-ups, `.html` editorial attachments, 22-row table soft-splits, and `@bot bye`.
+- [Self-chat & long-reply attachments](./self-chat-and-long-reply.md) covers sticky conversation follow-ups, direct `.html` attachments above `resultChars` (including multi-row Markdown tables), and `@bot bye`.
 - [Cross-chat governance](./cross-chat-governance.md) covers external group capture, `@bot chats`, `@bot mute`, and `@bot unmute`.
 - [Cards & inbox](./cards-and-inbox.md) covers question/approval cards, shortcut answers, and clearing pending cards.
 - [Concurrency, steer & cancel](./concurrency-steer-cancel.md) covers queueing behind a slow turn, `@bot cancel`, `@bot stop`, and zero zombie turns.

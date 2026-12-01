@@ -102,7 +102,6 @@ test('loadConfig: loads defaults, resolves relative paths, supports web->sim cha
   assert.equal(cfg.chats.contextMaxChats, 200);
   assert.deepEqual(cfg.selfChat.commandDevices, ['mobile']);
   assert.equal(cfg.selfChat.proactive, true);
-  assert.equal(cfg.selfChat.softSplitChars, 2800);
   assert.equal(cfg.selfChat.followUpWindowMs, 120_000);
   assert.equal(cfg.selfChat.hideChiefPrefix, false);
   assert.equal(cfg.selfChat.imageBatchMs, 1500);

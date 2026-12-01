@@ -1,17 +1,22 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import zlib from 'node:zlib';
 import { validateConfig } from '../src/config.ts';
 import { mdClip, mdSplit } from '../src/format.ts';
 import { OpenMausBotBridge } from '../src/openmausbot/bridge.ts';
 import { OpenMausBotClient } from '../src/openmausbot/client.ts';
-import { deliverBotReply } from '../src/openmausbot/delivery.ts';
+import { deliverBotReply, forwardBotMedia } from '../src/openmausbot/delivery.ts';
 import {
   buildLongReplyFilename,
   buildReplyHtml,
   extractMarkdownTitle,
+  extractSingleHtmlFromZip,
+  isHtmlAppMessage,
   pickLongReplyFormat,
   renderMarkdownToHtml,
 } from '../src/openmausbot/reply-html.ts';
@@ -122,7 +127,6 @@ test('deliverBotReply: long structured reply sends concise preview + HTML, untit
     transport: makeIm(sent, filesSent),
     dataDir,
     resultChars: 1000,
-    softSplitChars: 1600,
     longReplyFormat,
     onTelemetry: (ev) => telemetry.push({ type: ev.type, summary: ev.summary }),
   });
@@ -183,5 +187,187 @@ test('deliverBotReply: long structured reply sends concise preview + HTML, untit
   } finally {
     await bridge.stop();
     await omb.close();
+  }
+});
+
+function buildZipBuffer(entries: Array<{ name: string; data: Buffer; deflate?: boolean }>): Buffer {
+  const locals: Buffer[] = [];
+  const centrals: Buffer[] = [];
+  let offset = 0;
+  for (const e of entries) {
+    const nameBuf = Buffer.from(e.name, 'utf8');
+    const comp = e.deflate ? zlib.deflateRawSync(e.data) : e.data;
+    const method = e.deflate ? 8 : 0;
+    const crc = zlib.crc32(e.data) >>> 0;
+
+    const lfh = Buffer.alloc(30 + nameBuf.length);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt16LE(0x0800, 6);
+    lfh.writeUInt16LE(method, 8);
+    lfh.writeUInt32LE(crc, 14);
+    lfh.writeUInt32LE(comp.length, 18);
+    lfh.writeUInt32LE(e.data.length, 22);
+    lfh.writeUInt16LE(nameBuf.length, 26);
+    nameBuf.copy(lfh, 30);
+    locals.push(lfh, comp);
+
+    const cd = Buffer.alloc(46 + nameBuf.length);
+    cd.writeUInt32LE(0x02014b50, 0);
+    cd.writeUInt16LE(20, 4);
+    cd.writeUInt16LE(20, 6);
+    cd.writeUInt16LE(0x0800, 8);
+    cd.writeUInt16LE(method, 10);
+    cd.writeUInt32LE(crc, 16);
+    cd.writeUInt32LE(comp.length, 20);
+    cd.writeUInt32LE(e.data.length, 24);
+    cd.writeUInt16LE(nameBuf.length, 28);
+    cd.writeUInt32LE(offset, 42);
+    nameBuf.copy(cd, 46);
+    centrals.push(cd);
+
+    offset += lfh.length + comp.length;
+  }
+  const cdBuf = Buffer.concat(centrals);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, cdBuf, eocd]);
+}
+
+test('extractSingleHtmlFromZip 仅解包单页 HTML 并拒绝多文件/目录穿越/超大炸弹', () => {
+  const htmlBytes = Buffer.from('<!doctype html><html><body><h1>OK</h1></body></html>', 'utf8');
+  const storeZip = buildZipBuffer([{ name: 'report.html', data: htmlBytes, deflate: false }]);
+  const extractedStore = extractSingleHtmlFromZip(storeZip);
+  assert.equal(extractedStore?.name, 'report.html');
+  assert.equal(extractedStore?.buf.toString('utf8'), htmlBytes.toString('utf8'));
+
+  const deflateZip = buildZipBuffer([
+    { name: 'nested/', data: Buffer.alloc(0) },
+    { name: 'nested/demo.htm', data: htmlBytes, deflate: true },
+  ]);
+  const extractedDeflate = extractSingleHtmlFromZip(deflateZip);
+  assert.equal(extractedDeflate?.name, 'demo.htm');
+  assert.equal(extractedDeflate?.buf.toString('utf8'), htmlBytes.toString('utf8'));
+
+  const multiZip = buildZipBuffer([
+    { name: 'index.html', data: htmlBytes, deflate: true },
+    { name: 'app.js', data: Buffer.from('console.log(1)'), deflate: true },
+  ]);
+  assert.equal(extractSingleHtmlFromZip(multiZip), null);
+  assert.equal(extractSingleHtmlFromZip(buildZipBuffer([{ name: 'readme.txt', data: Buffer.from('hi') }])), null);
+  assert.equal(extractSingleHtmlFromZip(buildZipBuffer([{ name: '../evil.html', data: htmlBytes }])), null);
+  assert.equal(extractSingleHtmlFromZip(deflateZip, { maxUncompressedBytes: 12 }), null);
+  assert.equal(extractSingleHtmlFromZip(Buffer.from('not a zip')), null);
+  assert.equal(isHtmlAppMessage({ kind: 'app', app: { source: 'html' } }), true);
+  assert.equal(isHtmlAppMessage({ kind: 'app', app: { source: 'html', blocked: 'too-large' } }), false);
+});
+
+test('forwardBotMedia 与 TurnTracker 支持 show_html 直发 .html 与单 HTML .zip 自动拆包脱敏', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cobot-app-html-'));
+  const htmlPayload = '<!doctype html><html><body><h1>日报</h1><p>key=sk-proj-1234567890abcdefghijklmnopqrstuvwxyz</p></body></html>';
+  const singleZip = buildZipBuffer([{ name: 'cobot-attachment-test.html', data: Buffer.from(htmlPayload, 'utf8'), deflate: true }]);
+  const multiZip = buildZipBuffer([
+    { name: 'index.html', data: Buffer.from('<h1>site</h1>', 'utf8'), deflate: true },
+    { name: 'data.json', data: Buffer.from('{}', 'utf8'), deflate: true },
+  ]);
+
+  let appRev = 0;
+  const server = http.createServer((req, res) => {
+    const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+    if (u.pathname === '/api/threads/t1/messages/m_app_single/app/download') {
+      res.writeHead(200, {
+        'content-type': 'application/octet-stream',
+        'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(`日报卡片-v${appRev}.html`)}`,
+      });
+      res.end(Buffer.from(htmlPayload, 'utf8'));
+      return;
+    }
+    if (u.pathname === '/api/threads/t1/messages/m_app_multi/app/download') {
+      res.writeHead(409, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'downloadHasFiles' }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const port = (server.address() as AddressInfo).port;
+  const client = new OpenMausBotClient({ baseUrl: `http://127.0.0.1:${port}` });
+
+  const sent: SentImItem[] = [];
+  const filesSent: SentImFileItem[] = [];
+  const telemetry: Array<{ type: string; summary?: string }> = [];
+  const bridge = new OpenMausBotBridge({
+    client,
+    transport: makeIm(sent, filesSent),
+    dataDir,
+    onTelemetry: (ev) => telemetry.push({ type: ev.type, summary: ev.summary }),
+  });
+
+  try {
+    // 1. client.downloadMessageApp 200 vs 409
+    const dlOk = await client.downloadMessageApp('t1', 'm_app_single', { rev: 0 });
+    assert.equal(dlOk?.name, '日报卡片-v0.html');
+    assert.equal(dlOk?.mime, 'text/html');
+    const dl409 = await client.downloadMessageApp('t1', 'm_app_multi', { rev: 0 });
+    assert.equal(dl409, null);
+
+    // 2. forwardBotMedia: show_html 直发 + 去重 + rev 更新重发 + 409 静默跳过
+    const appMsg = { id: 'm_app_single', role: 'bot', kind: 'app', app: { source: 'html', title: '日报卡片', rev: 0 } };
+    assert.equal(await forwardBotMedia(bridge, 't1', [appMsg]), 1);
+    assert.equal(filesSent.length, 1);
+    assert.equal(filesSent[0].name, '日报卡片-v0.html');
+    assert.equal(filesSent[0].content.includes('sk-proj-1234567890'), false, 'show_html .html 必须完成凭证脱敏');
+
+    assert.equal(await forwardBotMedia(bridge, 't1', [appMsg]), 0, '同 rev 不得重复发送');
+    appRev = 1;
+    assert.equal(await forwardBotMedia(bridge, 't1', [{ ...appMsg, app: { ...appMsg.app, rev: 1 } }]), 1);
+    assert.equal(filesSent[1].name, '日报卡片-v1.html');
+
+    const multiAppMsg = { id: 'm_app_multi', role: 'bot', kind: 'app', text: '多文件页请在面板打开', app: { source: 'html', title: '多文件页', rev: 0 } };
+    assert.equal(await forwardBotMedia(bridge, 't1', [multiAppMsg]), 0);
+    assert.equal(telemetry.some((t) => t.type === 'media_failed'), false, '409 多文件应用不得触发 media_failed');
+
+    // 3. 单 HTML zip 兜底拆包 vs 多文件 zip 保留
+    client.downloadMessageFile = async (_tid, _mid, fp) => ({
+      buf: String(fp).includes('single') ? singleZip : multiZip,
+      mime: 'application/zip',
+      name: path.basename(String(fp)),
+    });
+    const zipSingleMsg = { id: 'm_zip_1', role: 'bot', kind: 'text', attachments: [{ path: '/tmp/single.zip', name: 'single.zip', mime: 'application/zip' }] };
+    const zipMultiMsg = { id: 'm_zip_2', role: 'bot', kind: 'text', attachments: [{ path: '/tmp/multi.zip', name: 'multi.zip', mime: 'application/zip' }] };
+    assert.equal(await forwardBotMedia(bridge, 't1', [zipSingleMsg, zipMultiMsg]), 2);
+    assert.equal(filesSent[2].name, 'cobot-attachment-test.html');
+    assert.equal(filesSent[2].content.includes('sk-proj-1234567890'), false, 'zip 解包出的 .html 必须走脱敏');
+    assert.equal(filesSent[3].name, 'multi.zip');
+
+    // 4. TurnTracker: 仅有 show_html 消息时（无 text 消息）直接发送 .html 且不误报空回复错误
+    client.getMessages = async () => ({
+      messages: [
+        { id: 'u_req', role: 'user', text: '发网页' },
+        { id: 'm_app_single', role: 'bot', requestMessageId: 'u_req', kind: 'app', app: { source: 'html', title: '日报卡片', rev: 2 } },
+      ],
+    });
+    appRev = 2;
+    const tracker = bridge.trackTurn({
+      key: 't1:u_req',
+      botId: 'b1',
+      botName: 'co-bot',
+      threadId: 't1',
+      reqMsgId: 'u_req',
+      sendId: null,
+    });
+    await tracker.complete('idle');
+    assert.equal(filesSent.length, 5);
+    assert.equal(filesSent[4].name, '日报卡片-v2.html');
+    assert.equal(sent.some((s) => s.text.includes('未返回有效回复')), false);
+  } finally {
+    await bridge.stop().catch(() => {});
+    await new Promise<void>((r) => server.close(() => r()));
+    fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });

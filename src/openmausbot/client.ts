@@ -427,6 +427,30 @@ export class OpenMausBotClient {
     };
   }
 
+  /** 下载 `show_html`（`kind: 'app'`）的单页 HTML 文档；若为多文件页面（HTTP 409）返回 null。 */
+  async downloadMessageApp(
+    threadId: string,
+    messageId: string,
+    { rev }: { rev?: number } = {},
+  ): Promise<{ buf: Buffer; mime: string; name: string } | null> {
+    const revQs = rev !== undefined && Number.isInteger(rev) && rev >= 0 ? `?rev=${rev}` : '';
+    try {
+      const res = await this.#fetchRaw(`/api/threads/${enc(threadId)}/messages/${enc(messageId)}/app/download${revQs}`, {
+        timeoutMs: Math.max(this.timeoutMs, 60_000),
+      });
+      const rawName = parseDispositionName(res.headers.get('content-disposition'), 'page.html');
+      const name = /\.html?$/i.test(rawName) ? rawName : `${rawName}.html`;
+      return {
+        buf: Buffer.from(await res.arrayBuffer()),
+        mime: 'text/html',
+        name,
+      };
+    } catch (e) {
+      if ((e as OmbHttpError)?.status === 409) return null;
+      throw e;
+    }
+  }
+
   /** 订阅 OpenMausBot 规范化 SSE 事件流，断线后带 cursor 自动重连，直到 signal 中止。 */
   async subscribeEvents(
     onEvent: (evt: OmbSseEvent) => Promise<void> | void,

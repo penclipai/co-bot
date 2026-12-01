@@ -296,7 +296,6 @@ test('OpenMausBotBridge capability-aware degradation: strips markdown, honors ma
     client: { async listBots() { return { bots: [], groups: [] }; }, async subscribeEvents() {} } as unknown as OpenMausBotClient,
     transport,
     resultChars: 1500,
-    softSplitChars: 2800,
   });
 
   await bridge.say('# 标题\n**加粗内容**与`代码`', null, 'u_quote_1', [{ label: '允许', text: 'ok' }]);

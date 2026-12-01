@@ -190,6 +190,38 @@ export interface OmbCardAttachment {
   source?: string;
 }
 
+export interface OmbAppMeta {
+  v?: number;
+  source?: string;
+  title?: string;
+  doc?: string;
+  rev?: number;
+  bytes?: number;
+  format?: string;
+  blocked?: string;
+}
+
+export interface OmbToolStep {
+  activity?: 'command' | 'read' | 'write' | 'edit' | 'web' | 'fetch' | 'search' | 'thinking' | 'reply' | 'summarizing' | string;
+  target?: string;
+  file?: string;
+  detail?: string;
+}
+
+export interface OmbRuntimeEvent {
+  type?: string;
+  threadId?: string;
+  turnId?: string;
+  itemId?: string;
+  itemType?: string;
+  streamKind?: string;
+  title?: string;
+  step?: OmbToolStep;
+  attempt?: number;
+  reason?: string;
+  ok?: boolean;
+}
+
 export interface OmbMessage {
   id?: string;
   role?: 'bot' | 'user' | 'system' | string;
@@ -206,8 +238,9 @@ export interface OmbMessage {
   error?: string;
   hasImage?: boolean;
   from?: { name?: string; botId?: string };
-  tool?: { name?: string; spoken?: string };
+  tool?: { name?: string; spoken?: string; step?: OmbToolStep; ok?: boolean };
   widget?: { v?: number; root?: Record<string, unknown> };
+  app?: OmbAppMeta;
   card?: OmbCard;
   burst?: OmbBurstCard;
   goalRun?: OmbGoalRun;
@@ -248,6 +281,7 @@ export interface OmbSseEvent {
   message?: OmbMessage;
   bot?: OmbBot;
   group?: OmbGroup;
+  event?: OmbRuntimeEvent;
 }
 
 export interface OmbTargetBot {
@@ -538,6 +572,7 @@ export interface TurnTrackerHandle {
   sawBusy: boolean;
   addSteeredRequest?: (reqMsgId: string | null, sendId?: string | null) => void;
   onMessage: (msg: OmbMessage) => boolean;
+  onRuntimeEvent?: (event: OmbRuntimeEvent) => void;
   complete: (jobState?: string | null) => Promise<void>;
   dispose: () => void;
   markStopped: () => void;
@@ -718,7 +753,6 @@ export interface BridgeOptions {
   outboundBufferMax?: number;
   outboundBufferTtlMs?: number;
   resultChars?: number;
-  softSplitChars?: number;
   longReplyFormat?: LongReplyFormat;
   followUpWindowMs?: number;
   hideChiefPrefix?: boolean;

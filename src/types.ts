@@ -58,7 +58,6 @@ export interface SelfChatConfig {
   quietHours: QuietHoursConfig;
   markdown: boolean;
   resultChars: number;
-  softSplitChars: number;
   longReplyFormat: LongReplyFormat;
   followUpWindowMs: number;
   hideChiefPrefix: boolean;

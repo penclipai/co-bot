@@ -12,7 +12,7 @@ import {
   sha256Hex,
 } from '../core/image-guard.ts';
 import { attachBotBadge, detectInternalOpsLeak, formatExternalBotPrefix, redactTextFileBeforeSend, scanAndRedactOutbound } from '../core/security.ts';
-import { clip, fileSafe, mdClip, mdSplit, plain, safeAttachmentName } from '../format.ts';
+import { clip, fileSafe, mdClip, plain, safeAttachmentName } from '../format.ts';
 import type { ChannelAction, ChannelSendOptions, InboundAttachment } from '../types.ts';
 import type { OpenMausBotBridge } from './bridge.ts';
 import { extractWidgetActions, fmtTokens, formatCardPrompt, formatOmbError } from './cards.ts';
@@ -21,7 +21,7 @@ import { formatDelegationResponse } from './delegation.ts';
 import { createAskDraftAndConfirm, parseAskProposal } from './follow-up.ts';
 import { allocateInboxRef } from './inbox.ts';
 import { compactChatCtx, rememberBounded, trimMapCap, unscopeMsgKey } from './mentions.ts';
-import { buildLongReplyFilename, buildReplyHtml, extractMarkdownTitle, pickLongReplyFormat } from './reply-html.ts';
+import { buildLongReplyFilename, buildReplyHtml, extractMarkdownTitle, extractSingleHtmlFromZip, isHtmlAppMessage, pickLongReplyFormat } from './reply-html.ts';
 import type { BridgeChatContext, CompactChatContext, MsgRoute, OmbMessage, PrivateDraft } from './types.ts';
 
 const MIME_EXT: Record<string, string> = {
@@ -290,7 +290,19 @@ export async function claimUploads(
   return { uploads: uploaded, transcripts, imageNotes };
 }
 
-/** 回传 Bot 生成的图片与文件附件到指定 IM 会话。 */
+async function writeAndSendMediaBuf(
+  bridge: OpenMausBotBridge,
+  buf: Buffer,
+  name: string,
+  outOpts: SendOutboundFileOpts,
+): Promise<void> {
+  fs.mkdirSync(bridge.inDir, { recursive: true });
+  const dest = path.join(bridge.inDir, `out-${Date.now()}-${name}`);
+  fs.writeFileSync(dest, buf);
+  await sendOutboundFile(bridge, dest, name, outOpts);
+}
+
+/** 回传 Bot 生成的图片、文件及单页 `show_html` 附件到指定 IM 会话。 */
 export async function forwardBotMedia(
   bridge: OpenMausBotBridge,
   threadId: string,
@@ -317,11 +329,7 @@ export async function forwardBotMedia(
         try {
           const { buf, mime } = await bridge.client.downloadMessageImage(threadId, msg.id);
           const ext = MIME_EXT[mime.split(';')[0].trim().toLowerCase()] || '.png';
-          const name = `image-${String(msg.id).slice(0, 8)}${ext}`;
-          fs.mkdirSync(bridge.inDir, { recursive: true });
-          const dest = path.join(bridge.inDir, `out-${Date.now()}-${name}`);
-          fs.writeFileSync(dest, buf);
-          await sendOutboundFile(bridge, dest, name, outOpts);
+          await writeAndSendMediaBuf(bridge, buf, `image-${String(msg.id).slice(0, 8)}${ext}`, outOpts);
           forwarded += 1;
         } catch (e) {
           const reason = formatOmbError(e);
@@ -331,6 +339,27 @@ export async function forwardBotMedia(
       }
     }
     if (!canFiles) continue;
+    if (isHtmlAppMessage(msg) && typeof bridge.client.downloadMessageApp === 'function') {
+      const k = `${msg.id}:__app__:${msg.app?.rev ?? 0}`;
+      if (!bridge.deliveredMedia.has(k)) {
+        rememberBounded(bridge.deliveredMedia, k);
+        mediaDirty = true;
+        try {
+          const res = await bridge.client.downloadMessageApp(threadId, msg.id, msg.app?.rev !== undefined ? { rev: msg.app.rev } : undefined);
+          if (res) {
+            const rawBase = res.name || `${msg.app?.title || 'page'}.html`;
+            let safe = safeAttachmentName(rawBase, `page-${String(msg.id).slice(0, 8)}.html`);
+            if (!/\.html?$/i.test(safe)) safe = `${safe}.html`;
+            await writeAndSendMediaBuf(bridge, res.buf, safe, outOpts);
+            forwarded += 1;
+          }
+        } catch (e) {
+          const reason = formatOmbError(e);
+          console.warn('[omb-media] HTML 应用回传失败:', msg.app?.title || msg.id, reason);
+          bridge.emitTelemetry('media_failed', { chatId: chatId || bridge.selfChat || null, summary: `app ${msg.id}: ${reason}` });
+        }
+      }
+    }
     for (const att of msg.attachments ?? []) {
       const attPath = att?.path || att?.href || att?.url;
       if (!attPath) continue;
@@ -341,10 +370,14 @@ export async function forwardBotMedia(
       try {
         const res = await bridge.client.downloadMessageFile(threadId, msg.id, attPath);
         const safe = safeAttachmentName(att.name || res.name, `file-${Date.now()}`);
-        fs.mkdirSync(bridge.inDir, { recursive: true });
-        const dest = path.join(bridge.inDir, `out-${Date.now()}-${safe}`);
-        fs.writeFileSync(dest, res.buf);
-        await sendOutboundFile(bridge, dest, safe, outOpts);
+        const singleHtml = (/\.zip$/i.test(safe) || res.mime === 'application/zip') ? extractSingleHtmlFromZip(res.buf) : null;
+        if (singleHtml) {
+          let htmlName = safeAttachmentName(singleHtml.name, safe.replace(/\.zip$/i, '.html'));
+          if (!/\.html?$/i.test(htmlName)) htmlName = `${htmlName}.html`;
+          await writeAndSendMediaBuf(bridge, singleHtml.buf, htmlName, outOpts);
+        } else {
+          await writeAndSendMediaBuf(bridge, res.buf, safe, outOpts);
+        }
         forwarded += 1;
       } catch (e) {
         const reason = formatOmbError(e);
@@ -580,20 +613,7 @@ export async function deliverBotReply(
     : '';
   const tailSuffix = `${draftFooter}${delegationTagSuffix}`;
   const fixedPrefix = privHead + proHead;
-  const composeMessage = (
-    partBody: string,
-    { partIndex, partTotal, includeFixed = true, includeTag = true }: {
-      partIndex?: number;
-      partTotal?: number;
-      includeFixed?: boolean;
-      includeTag?: boolean;
-    } = {},
-  ): string => {
-    const badged = badge ? attachBotBadge(badge, partBody, { partIndex, partTotal }) : partBody;
-    return `${includeFixed ? fixedPrefix : ''}${badged}${includeTag ? tailSuffix : ''}`;
-  };
-
-  const full = composeMessage(bodyCore);
+  const full = `${fixedPrefix}${badge ? attachBotBadge(badge, bodyCore) : bodyCore}${tailSuffix}`;
   const compactCtx = compactChatCtx(chatCtx);
   const route: MsgRoute = {
     botId,
@@ -610,7 +630,6 @@ export async function deliverBotReply(
     } : {}),
   };
   const effResult = bridge.effectiveResultChars();
-  const effSoftSplit = bridge.effectiveSoftSplitChars();
   const caps = bridge.channelCaps();
   const useMarkdown = Boolean(bridge.markdown && caps?.markdown !== false);
   const badgeEffLen = badge ? (useMarkdown ? badge.length : plain(badge).length) : 0;
@@ -649,36 +668,6 @@ export async function deliverBotReply(
   if (full.length <= effResult) {
     const sid = await bridge.say(full, route, quoteReplyId, outActions);
     if (sid) sentIds.push(sid);
-  } else if (effSoftSplit > effResult && full.length <= effSoftSplit) {
-    let chunks: string[];
-    if (badge) {
-      const splitOverhead = fixedPrefix.length + badgeEffLen + 12 + tailSuffix.length;
-      const splitCap = Math.max(20, effResult - splitOverhead);
-      const rawChunks = mdSplit(bodyCore, splitCap);
-      chunks = rawChunks.map((part, idx) => composeMessage(part, {
-        partIndex: idx + 1,
-        partTotal: rawChunks.length,
-        includeFixed: idx === 0,
-        includeTag: idx === rawChunks.length - 1,
-      }));
-    } else {
-      const splitCap = Math.max(20, effResult - tailSuffix.length);
-      const baseText = `${fixedPrefix}${bodyCore}`;
-      chunks = mdSplit(baseText, splitCap);
-      if (tailSuffix && chunks.length) chunks[chunks.length - 1] += tailSuffix;
-    }
-    for (let i = 0; i < chunks.length; i++) {
-      const sid = await bridge.say(
-        chunks[i],
-        {
-          ...route,
-          ombMsgId: i === chunks.length - 1 ? (finalMsg?.id ?? null) : null,
-        },
-        i === 0 ? quoteReplyId : null,
-        i === chunks.length - 1 ? outActions : null,
-      );
-      if (sid) sentIds.push(sid);
-    }
   } else {
     const canAttach = bridge.supportsFiles();
     const attachFormats: Array<'html' | 'md'> = canAttach ? pickLongReplyFormat(bodyCore, bridge.longReplyFormat) : [];

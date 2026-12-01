@@ -1,9 +1,12 @@
 /**
- * 长回复零 JS 单文件编辑风 HTML 排版渲染器（严格适配 CSP `script-src 'none'`）。
+ * 长回复零 JS 单文件编辑风 HTML 排版渲染器（严格适配 CSP `script-src 'none'`），兼含单 HTML 附件提取辅助。
  */
+import path from 'node:path';
+import zlib from 'node:zlib';
 import { clip, fileSafe } from '../format.ts';
 import type { LongReplyFormat } from '../types.ts';
 import { escapeHtml } from './help-html.ts';
+import type { OmbMessage } from './types.ts';
 
 export interface ReplyHtmlTocItem {
   id: string;
@@ -538,4 +541,109 @@ export function buildReplyHtml({
 </body>
 </html>
 `;
+}
+
+const MAX_SINGLE_HTML_ZIP_BYTES = 5 * 1024 * 1024;
+const ZIP_EOCD_SIG = 0x06054b50;
+const ZIP_CD_SIG = 0x02014b50;
+const ZIP_LFH_SIG = 0x04034b50;
+
+/** 判断 OpenMausBot 消息是否为可按单页下载的 `show_html`（`kind: 'app'`）。 */
+export function isHtmlAppMessage(msg: OmbMessage | null | undefined): boolean {
+  return Boolean(msg && msg.kind === 'app' && msg.app?.source === 'html' && !msg.app?.blocked);
+}
+
+function hasUnsafeZipPath(rawName: string): boolean {
+  if (!rawName || /^[/\\]/.test(rawName) || /^[a-zA-Z]:/.test(rawName)) return true;
+  for (let i = 0; i < rawName.length; i += 1) {
+    const code = rawName.charCodeAt(i);
+    if (code < 32 || code === 127) return true;
+  }
+  const parts = rawName.split(/[/\\]+/);
+  return parts.some((seg) => seg === '..');
+}
+
+/** 若 ZIP 压缩包内恰好只含 1 个安全的 `.html`/`.htm` 文件，则直接解包提取该单页内容，否则返回 null。 */
+export function extractSingleHtmlFromZip(
+  zipBuf: Buffer,
+  { maxUncompressedBytes = MAX_SINGLE_HTML_ZIP_BYTES }: { maxUncompressedBytes?: number } = {},
+): { name: string; buf: Buffer } | null {
+  if (!Buffer.isBuffer(zipBuf) || zipBuf.length < 22) return null;
+  const minOff = Math.max(0, zipBuf.length - 65557);
+  let eocdOff = -1;
+  for (let i = zipBuf.length - 22; i >= minOff; i -= 1) {
+    if (zipBuf.readUInt32LE(i) === ZIP_EOCD_SIG) {
+      const commentLen = zipBuf.readUInt16LE(i + 20);
+      if (i + 22 + commentLen === zipBuf.length) {
+        eocdOff = i;
+        break;
+      }
+    }
+  }
+  if (eocdOff < 0) return null;
+
+  const totalEntries = zipBuf.readUInt16LE(eocdOff + 10);
+  const cdSize = zipBuf.readUInt32LE(eocdOff + 12);
+  const cdOffset = zipBuf.readUInt32LE(eocdOff + 16);
+  if (!totalEntries || cdOffset + cdSize > eocdOff) return null;
+
+  let target: {
+    name: string;
+    method: number;
+    flags: number;
+    compSize: number;
+    uncompSize: number;
+    lfhOffset: number;
+  } | null = null;
+
+  let cursor = cdOffset;
+  for (let idx = 0; idx < totalEntries && cursor + 46 <= cdOffset + cdSize; idx += 1) {
+    if (zipBuf.readUInt32LE(cursor) !== ZIP_CD_SIG) return null;
+    const flags = zipBuf.readUInt16LE(cursor + 8);
+    const method = zipBuf.readUInt16LE(cursor + 10);
+    const compSize = zipBuf.readUInt32LE(cursor + 20);
+    const uncompSize = zipBuf.readUInt32LE(cursor + 24);
+    const nameLen = zipBuf.readUInt16LE(cursor + 28);
+    const extraLen = zipBuf.readUInt16LE(cursor + 30);
+    const commentLen = zipBuf.readUInt16LE(cursor + 32);
+    const lfhOffset = zipBuf.readUInt32LE(cursor + 42);
+    if (cursor + 46 + nameLen + extraLen + commentLen > cdOffset + cdSize) return null;
+
+    const rawName = zipBuf.subarray(cursor + 46, cursor + 46 + nameLen).toString('utf8');
+    cursor += 46 + nameLen + extraLen + commentLen;
+    if ((rawName.endsWith('/') || rawName.endsWith('\\')) && uncompSize === 0) continue;
+    if (target) return null;
+    if (hasUnsafeZipPath(rawName)) return null;
+    const base = path.posix.basename(rawName.replace(/\\/g, '/'));
+    if (!/\.html?$/i.test(base)) return null;
+    target = { name: base, method, flags, compSize, uncompSize, lfhOffset };
+  }
+
+  if (!target) return null;
+  if ((target.flags & 1) !== 0) return null;
+  if (target.compSize === 0xffffffff || target.uncompSize === 0xffffffff) return null;
+  if (target.uncompSize <= 0 || target.uncompSize > maxUncompressedBytes) return null;
+
+  const lo = target.lfhOffset;
+  if (lo + 30 > zipBuf.length || zipBuf.readUInt32LE(lo) !== ZIP_LFH_SIG) return null;
+  const lfhNameLen = zipBuf.readUInt16LE(lo + 26);
+  const lfhExtraLen = zipBuf.readUInt16LE(lo + 28);
+  const dataStart = lo + 30 + lfhNameLen + lfhExtraLen;
+  if (dataStart + target.compSize > zipBuf.length) return null;
+
+  const compressed = zipBuf.subarray(dataStart, dataStart + target.compSize);
+  let outBuf: Buffer;
+  try {
+    if (target.method === 0) {
+      outBuf = Buffer.from(compressed);
+    } else if (target.method === 8) {
+      outBuf = zlib.inflateRawSync(compressed, { maxOutputLength: maxUncompressedBytes });
+    } else {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+  if (!outBuf.length || outBuf.length > maxUncompressedBytes || outBuf.includes(0)) return null;
+  return { name: target.name, buf: outBuf };
 }

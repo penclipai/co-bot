@@ -3,15 +3,17 @@
  */
 import { attachBotBadge } from '../core/security.ts';
 import type { OpenMausBotBridge } from './bridge.ts';
-import { extractWidgetFallbackText, formatActivity, formatGoalProgress, formatOmbError } from './cards.ts';
+import { extractWidgetFallbackText, formatActivity, formatGoalProgress, formatOmbError, formatRuntimeActivity, isSystemNoticeToolName } from './cards.ts';
 import { messageNeedsInput } from './client.ts';
 import { getCachedBotRoster } from './thread-manager.ts';
 import { botCommandTarget, formatOriginBanner } from './command-helpers.ts';
 import { compactChatCtx, rememberBounded, trimMapCap } from './mentions.ts';
+import { isHtmlAppMessage } from './reply-html.ts';
 import type {
   BridgeChatContext,
   CompactChatContext,
   OmbMessage,
+  OmbRuntimeEvent,
   TurnTrackerHandle,
 } from './types.ts';
 
@@ -53,7 +55,7 @@ function collectTurnMessages(messages: OmbMessage[], reqMsgIds: Set<string>, sen
   }
   for (const m of windowBots) {
     if (seen.has(m) || m.requestMessageId) continue;
-    if (m.kind === 'screen' || m.kind === 'burst' || m.kind === 'goal.run' || m.kind === 'widget' || m.hasImage || (Array.isArray(m.attachments) && m.attachments.length > 0)) {
+    if (m.kind === 'screen' || m.kind === 'burst' || m.kind === 'goal.run' || m.kind === 'widget' || isHtmlAppMessage(m) || m.hasImage || (Array.isArray(m.attachments) && m.attachments.length > 0)) {
       seen.add(m);
     }
   }
@@ -621,9 +623,34 @@ export function createTurnTracker(
           });
         } else {
           const forwardedMedia = await forwardBotMedia(threadId, matched, { chatId: chatCtx?.replyChatId || bridge.selfChat });
-          const hasMediaMsg = matched.some((m) => m.kind === 'screen' || m.hasImage || (Array.isArray(m.attachments) && m.attachments.length > 0));
+          if (forwardedMedia > 0) {
+            if (!isExternal && startedAt >= bridge.lastByeAt) bridge.lastBotReplyAt = bridge.now();
+            bridge.saveState();
+            if (!isGroup) await maybeWarnHighContext(botId, threadId, chatCtx);
+            return;
+          }
+          const appFallback = matched.findLast((m) => isHtmlAppMessage(m) && String(m.text ?? '').trim());
+          if (appFallback) {
+            if (appFallback.id) rememberBounded(bridge.deliveredOmbIds, appFallback.id);
+            await deliverBotReply({
+              botId,
+              botName,
+              threadId,
+              text: String(appFallback.text ?? '').trim(),
+              finalMsg: appFallback,
+              mediaMessages: matched,
+              proactive: false,
+              isGroup,
+              speakerName: isGroup ? (appFallback.from?.name || '') : '',
+              turnStartedAt: startedAt,
+              chatCtx,
+            });
+            await maybeWarnHighContext(botId, threadId, chatCtx);
+            return;
+          }
+          const hasMediaMsg = matched.some((m) => m.kind === 'screen' || isHtmlAppMessage(m) || m.hasImage || (Array.isArray(m.attachments) && m.attachments.length > 0));
           const hasBurstCard = matched.some((m) => m.kind === 'burst');
-          if (!forwardedMedia && !hasMediaMsg && !hasBurstCard && !stoppedByUser) {
+          if (!hasMediaMsg && !hasBurstCard && !stoppedByUser) {
             const listed = typeof bridge.client.listBots === 'function' ? await getCachedBotRoster(bridge, { force: true }).catch(() => null) : null;
             const curBot = (listed?.bots ?? []).find((b) => b.id === botId);
             const isDead = curBot?.activity === 'dead';
@@ -730,6 +757,13 @@ export function createTurnTracker(
       awaitingResumeVersion = undefined;
       if (msg.kind === 'digest') return true;
       if (msg.kind === 'activity') {
+        if (msg.tool?.ok !== undefined) {
+          if (latestActivity && msg.tool?.name && !isSystemNoticeToolName(msg.tool.name)) {
+            latestActivity = '💭 思考中…';
+            scheduleProgress();
+          }
+          return true;
+        }
         latestActivity = formatActivity(msg);
         scheduleProgress();
         return true;
@@ -839,6 +873,14 @@ export function createTurnTracker(
         return true;
       }
       return true;
+    },
+    onRuntimeEvent: (event: OmbRuntimeEvent): void => {
+      if (settled || waitingForInput || !event) return;
+      const next = formatRuntimeActivity(event);
+      if (!next) return;
+      touchActivity();
+      latestActivity = next;
+      scheduleProgress();
     },
     complete,
     dispose,

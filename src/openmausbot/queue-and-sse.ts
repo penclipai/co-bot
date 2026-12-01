@@ -9,6 +9,7 @@ import { buildExternalChatCtx } from './collaborator-router.ts';
 import { dispatchToBot } from './dispatch.ts';
 import { reconcilePendingCards } from './inbox.ts';
 import { inQuietHours, rememberBounded, trimMapCap } from './mentions.ts';
+import { isHtmlAppMessage } from './reply-html.ts';
 import { invalidateBotListCache, isBurstChildThread } from './thread-manager.ts';
 import type {
   BridgeChatContext,
@@ -292,6 +293,36 @@ async function handleProactiveMessage(bridge: OpenMausBotBridge, threadId: strin
   }
 
   const text = String(msg.text ?? '').trim();
+  if (isHtmlAppMessage(msg)) {
+    rememberBounded(bridge.deliveredOmbIds, msg.id);
+    if (extChat) {
+      bridge.saveState();
+      return;
+    }
+    if (inQuietHours(bridge.now(), bridge.quietHours)) {
+      bridge.quietQueue.push({ botId, botName, threadId, isGroup, speakerName, speakerBotId, text: text || '（HTML 网页附件）', finalMsg: msg });
+      bridge.saveState();
+      return;
+    }
+    bridge.saveState();
+    const sentApp = await forwardBotMedia(bridge, threadId, [msg], { chatId: bridge.selfChat });
+    if (sentApp === 0 && text) {
+      await deliverBotReply(bridge, {
+        botId,
+        botName,
+        threadId,
+        text,
+        finalMsg: msg,
+        mediaMessages: [msg],
+        proactive: true,
+        isGroup,
+        speakerName,
+        chatCtx: proChatCtx,
+      });
+    }
+    return;
+  }
+
   const hasMedia = Boolean(msg.hasImage || (Array.isArray(msg.attachments) && msg.attachments.length > 0));
   if (msg.kind === 'text' && !msg.turnTerminal && !text && hasMedia) {
     rememberBounded(bridge.deliveredOmbIds, msg.id);
@@ -566,6 +597,14 @@ export async function handleSseEvent(bridge: OpenMausBotBridge, evt: OmbSseEvent
   }
   if (!wasConnected && bridge.activeBursts.size > 0) {
     void reconcileActiveBursts(bridge).catch(() => {});
+  }
+  if (evt.kind === 'runtime' && evt.event) {
+    const threadId = evt.threadId ?? evt.event.threadId;
+    if (!threadId) return;
+    for (const turn of bridge.activeTurns.values()) {
+      if (turn.threadId === threadId) turn.onRuntimeEvent?.(evt.event);
+    }
+    return;
   }
   if ((evt.kind === 'message' || evt.kind === 'message.patch') && evt.message) {
     const threadId = evt.threadId ?? evt.message.threadId;

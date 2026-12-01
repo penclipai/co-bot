@@ -1,12 +1,12 @@
 # Self-chat and long-reply attachments
 
-Users chat with `co-bot` in the `self` room via `@bot <prompt>`, continue without re-typing `@bot` inside the follow-up window, receive concise previews paired with zero-JS sandboxed `.html` attachments for long structured replies or table-preserving `(1/2)`/`(2/2)` splits, and exit sticky mode cleanly with `bye`.
+Users chat with `co-bot` in the `self` room via `@bot <prompt>`, continue without re-typing `@bot` inside the follow-up window, receive concise previews paired with zero-JS sandboxed `.html` attachments whenever structured replies or tables exceed `resultChars`, and exit sticky mode cleanly with `bye`.
 
 ## Sub-features
 
 - `self-chat-basic` sends `@bot hello quick check` and receives a reply bubble over `/events`.
 - `long-reply-html` sends a structured >2200-char report and delivers a concise preview plus an `.html` attachment served with `script-src 'none'` sandbox CSP, TOC, and `<details class="raw-md">`.
-- `table-soft-split` sends a 22-row Markdown table and repeats table headers cleanly across `(1/2)` and `(2/2)`.
+- `table-html` sends a 22-row Markdown table exceeding `resultChars` and delivers a concise preview plus an `.html` attachment rendering the full table cleanly.
 - `sticky-bye` sends `bye` and returns `bridge.stickyActive` to `false`.
 
 ## How to get to it (user POV)
@@ -22,7 +22,7 @@ Preconditions:
 
 - **Run end-to-end journey.** Execute `node .agents/skills/verify-cobot/scripts/verify-cobot.ts drive --instance <outDir>/instance.json --feature self-chat-and-long-reply --out <outDir>`.
 - **Observe preview and attachment.** Confirm `<outDir>/self-chat-and-long-reply.proof.json` shows `预览` text containing `完整回复见下一条附件`, attachment `file.mime === "text/html"`, `GET /files/<id>` status `200` with `Content-Security-Policy` including `script-src 'none'`, zero `<script>` tags, and `<details class="raw-md">`.
-- **Observe split tables and exit.** Confirm `table-split` emitted at least 2 bubbles each containing `| 缓存策略 |` headers, and `bye` yielded `stickyActive === false`.
+- **Observe table HTML and exit.** Confirm `table-html` delivered a `.html` attachment containing the full `<table>` rows, and `bye` yielded `stickyActive === false`.
 
 ## Gotchas
 

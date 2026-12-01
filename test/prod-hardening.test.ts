@@ -24,20 +24,25 @@ test('Unit 1 (P0): PEM redaction across mdSplit/mdClip, H1 secret redaction, fol
     const pemLines = Array.from({ length: 24 }, (_, i) => `MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQSecretLine${String(i).padStart(2, '0')}XYZ12345`);
     const pem = `-----BEGIN RSA PRIVATE KEY-----\n${pemLines.join('\n')}\n-----END RSA PRIVATE KEY-----`;
 
-    // 1a. Single PEM split inside soft-split range must still be redacted before splitting
+    // 1a. PEM over resultChars must be redacted before preview clipping & attachment generation
     {
       const sent: SentImItem[] = [];
+      const files: SentImFileItem[] = [];
       const b = new OpenMausBotBridge({
         client: new OpenMausBotClient({ baseUrl: omb.baseUrl }),
-        transport: makeIm(sent),
+        transport: makeIm(sent, files),
         dataDir: path.join(tmp, 'u1a'),
         resultChars: 1500,
-        softSplitChars: 2800,
         turnStallMs: 0,
       });
       await deliverBotReply(b, { botId: 'b1', botName: 'co-bot', threadId: 't1', text: `${'Intro line.\n\n'.repeat(15)}${pem}` });
-      assert.equal(sent.some((m) => m.text.includes('SecretLine00')), false, 'soft-split must not tear PEM and leak raw key lines');
-      assert.equal(sent.some((m) => m.text.includes('[已脱敏:private_key]')), true, 'PEM must be redacted once before soft-split');
+      assert.equal(sent.some((m) => m.text.includes('SecretLine00')), false, 'preview must not leak raw PEM key lines');
+      assert.equal(files.some((f) => f.content.includes('SecretLine00')), false, 'attachment must not leak raw PEM key lines');
+      assert.equal(
+        sent.some((m) => m.text.includes('[已脱敏:private_key]')) || files.some((f) => f.content.includes('[已脱敏:private_key]')),
+        true,
+        'PEM must be redacted before preview clip & attachment',
+      );
     }
 
     // 1b. Long-reply preview clip & H1 heading secret must be redacted before clip/filename/HTML title
@@ -49,7 +54,6 @@ test('Unit 1 (P0): PEM redaction across mdSplit/mdClip, H1 secret redaction, fol
         transport: makeIm(sent, files),
         dataDir: path.join(tmp, 'u1b'),
         resultChars: 1500,
-        softSplitChars: 2800,
         longReplyFormat: 'html',
         turnStallMs: 0,
       });

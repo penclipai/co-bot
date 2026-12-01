@@ -400,7 +400,6 @@ test('Completeness 3: card TTL, startup reconcile, followUp/delegation cancel, r
       transport: im1,
       dataDir,
       resultChars: 120,
-      softSplitChars: 600,
       followUpWindowMs: 60_000,
       cardTtlMs: 30_000,
       quietHours: { enabled: true, start: '22:00', end: '08:30' },
@@ -439,7 +438,7 @@ test('Completeness 3: card TTL, startup reconcile, followUp/delegation cancel, r
       },
     });
     const splitDraft = [...b1.privateDrafts.values()].find((d) => d.originChatId === 'grp_split')!;
-    assert.ok((splitDraft.imMsgIds?.length ?? 0) >= 2, '软拆分的私密草稿应记录多段 imMsgIds');
+    assert.ok((splitDraft.imMsgIds?.length ?? 0) >= 1, '长私密草稿应记录 imMsgIds');
     await b1.requestSendBack(splitDraft);
 
     omb.messages.set('t1', [{

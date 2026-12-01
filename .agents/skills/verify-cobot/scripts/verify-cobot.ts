@@ -184,7 +184,7 @@ async function runServe(outDir: string): Promise<void> {
     channel: { use: 'sim', options: {} },
     web: { host: '127.0.0.1', port: 0 },
     dataDir,
-    selfChat: { trigger: '@bot', resultChars: 1200, softSplitChars: 2800, longReplyFormat: 'auto', followUpWindowMs: 120_000 },
+    selfChat: { trigger: '@bot', resultChars: 1200, longReplyFormat: 'auto', followUpWindowMs: 120_000 },
     chats: { mode: 'owner_everywhere' },
   }, null, 2));
 
@@ -394,9 +394,17 @@ async function driveFeature(baseUrl: string, feature: string, outDir: string): P
 
       const idxTbl = rec.events.length;
       await sendMsg(baseUrl, '[TABLE_SPLIT]');
-      await rec.waitFor((arr) => arr.slice(idxTbl).filter((e) => String(e.text || '').includes('| 缓存策略 |')).length >= 2);
-      const splitBubbles = rec.events.slice(idxTbl).map((e) => e.text || '');
-      steps.push({ action: 'table-split', bubblesCount: splitBubbles.length });
+      await rec.waitFor((arr) => arr.slice(idxTbl).some((e) => Boolean(e.file?.url?.startsWith('/files/'))));
+      const tblEvs = rec.events.slice(idxTbl);
+      const tblPreview = tblEvs.find((e) => String(e.text || '').includes('完整回复见下一条附件'));
+      const tblFile = tblEvs.find((e) => e.file?.url);
+      if (!tblPreview || !tblFile?.file?.url) throw new Error('Missing preview or .html attachment for 22-row table');
+      const tblResp = await fetch(`${baseUrl}${tblFile.file.url}`);
+      const tblHtml = await tblResp.text();
+      if (tblResp.status !== 200 || !tblHtml.includes('缓存策略') || !tblHtml.includes('<table') || /<script\b/i.test(tblHtml)) {
+        throw new Error(`Invalid table HTML attachment: status=${tblResp.status}`);
+      }
+      steps.push({ action: 'table-html', previewText: tblPreview.text, file: tblFile.file, htmlLength: tblHtml.length });
 
       const idxBye = rec.events.length;
       await sendMsg(baseUrl, 'bye');

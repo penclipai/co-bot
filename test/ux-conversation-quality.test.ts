@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { OpenMausBotBridge } from '../src/openmausbot/bridge.ts';
-import { formatActivity } from '../src/openmausbot/cards.ts';
+import { formatActivity, formatRuntimeActivity } from '../src/openmausbot/cards.ts';
 import { OpenMausBotClient } from '../src/openmausbot/client.ts';
 import { formatCoordinatorInboxLines, reconcilePendingCards } from '../src/openmausbot/inbox.ts';
 import type { CoordinatorInboxSummary } from '../src/openmausbot/types.ts';
@@ -211,7 +211,6 @@ test('UX regression: inbox count summary, job-idle reconcile, persisted MausBot 
     transport,
     dataDir,
     resultChars: 120,
-    softSplitChars: 120,
     hideChiefPrefix: false,
   });
 
@@ -339,6 +338,171 @@ test('UX regression: @bot summary suppresses pre-tool opening chatter and delive
     assert.equal(sent.length, 1, '@bot summary 应抑制中间拉取开场白，仅发终态纪要');
     assert.equal(sent[0].text.includes('我先拉取'), false);
     assert.match(sentPrompts[0] || '', /用中文输出精炼只读纪要（仅给本人看），直接输出正文/);
+  } finally {
+    await bridge.stop();
+    await omb.close();
+  }
+});
+
+test('UX regression: tool.step short targets, path/command fallback sanitization, and runtime SSE phases', async () => {
+  // 1. tool.step short targets
+  assert.equal(
+    formatActivity({
+      tool: {
+        name: 'C:\\Windows\\System32\\cmd.exe /c cd /d d:\\Projects\\happy-bot && npm run verify',
+        step: { activity: 'command', target: 'npm run verify' },
+      },
+    }),
+    '⚙️ 正在运行 npm run verify…',
+  );
+  assert.equal(
+    formatActivity({ tool: { name: 'read_file', step: { activity: 'read', target: 'd:\\Projects\\happy-bot\\src\\cards.ts' } } }),
+    '⚙️ 正在读取 cards.ts…',
+  );
+  assert.equal(
+    formatActivity({ tool: { name: 'write_file', step: { activity: 'write', target: 'report.html' } } }),
+    '⚙️ 正在写入 report.html…',
+  );
+  assert.equal(
+    formatActivity({ tool: { name: 'edit_file', step: { activity: 'edit', target: 'src/index.ts' } } }),
+    '⚙️ 正在编辑 index.ts…',
+  );
+  assert.equal(
+    formatActivity({ tool: { name: 'web_search', step: { activity: 'web', target: '"OpenMausBot SSE"' } } }),
+    '⚙️ 正在搜索网页「OpenMausBot SSE」…',
+  );
+  assert.equal(
+    formatActivity({ tool: { name: 'web_fetch', step: { activity: 'fetch', target: 'https://www.github.com/org/repo' } } }),
+    '⚙️ 正在阅读 github.com…',
+  );
+  assert.equal(
+    formatActivity({ tool: { name: 'grep', step: { activity: 'search', target: 'foo' } } }),
+    '⚙️ 正在搜索代码…',
+  );
+  // Defense-in-depth when step.target leaks a Windows path or shell chain
+  assert.equal(
+    formatActivity({ tool: { name: 'shell', step: { activity: 'command', target: 'C:\\Windows\\System32\\cmd.exe /c dir' } } }),
+    '⚙️ 正在执行命令…',
+  );
+
+  // 2. Fallback when step is omitted and tool.name contains full command / path / chip / unknown tool
+  assert.equal(
+    formatActivity({
+      tool: {
+        name: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -Command "Get-ChildItem d:\\Projects\\happy-bot"',
+        spoken: 'running powershell -Command Get-ChildItem',
+      },
+    }),
+    '⚙️ 正在执行命令…',
+  );
+  assert.equal(
+    formatActivity({ tool: { name: 'cd /d/Projects/happy-bot && npm test' } }),
+    '⚙️ 正在执行命令…',
+  );
+  assert.equal(formatActivity({ tool: { name: 'agents_show_html' } }), '⚙️ 正在生成页面…');
+  assert.equal(formatActivity({ tool: { name: 'mcp__agents__show_html' } }), '⚙️ 正在生成页面…');
+  assert.equal(formatActivity({ tool: { name: 'retrying — attempt 2' } }), '🔄 正在重试…');
+  assert.equal(formatActivity({ tool: { name: 'Waiting on your approval in @Worker' } }), '⏳ 等待你确认…');
+  assert.equal(formatActivity({ tool: { name: 'notice: safety floor blocked command' } }), '⏳ 还在处理中…');
+  assert.equal(formatActivity({ tool: { name: 'customWeirdTool' } }), '⚙️ 正在处理中…');
+  assert.equal(
+    formatActivity({ tool: { name: 'fetch', spoken: 'https://127.0.0.1:8799/api/test' } }),
+    '⚙️ 正在抓取网页…',
+  );
+
+  // 3. formatRuntimeActivity phase formatting
+  assert.equal(formatRuntimeActivity({ type: 'turn.started' }), '💭 思考中…');
+  assert.equal(formatRuntimeActivity({ type: 'item.started', itemType: 'reasoning' }), '💭 思考中…');
+  assert.equal(
+    formatRuntimeActivity({ type: 'item.started', itemType: 'tool', title: 'bash', step: { activity: 'command', target: 'npm test' } }),
+    '⚙️ 正在运行 npm test…',
+  );
+  assert.equal(formatRuntimeActivity({ type: 'item.updated', itemType: 'reasoning' }), '💭 思考中…');
+  assert.equal(formatRuntimeActivity({ type: 'item.completed', itemType: 'tool', ok: true }), '💭 思考中…');
+  assert.equal(formatRuntimeActivity({ type: 'content.delta', streamKind: 'reasoning_text' }), '💭 思考中…');
+  assert.equal(formatRuntimeActivity({ type: 'content.delta', streamKind: 'assistant_text' }), '✍️ 正在撰写回复…');
+  assert.equal(formatRuntimeActivity({ type: 'turn.retrying', attempt: 2 }), '🔄 正在重试…');
+  assert.equal(formatRuntimeActivity({ type: 'context.compacted' }), '⏳ 正在整理上下文…');
+  assert.equal(formatRuntimeActivity({ type: 'request.opened' }), '');
+  assert.equal(formatRuntimeActivity({ type: 'turn.completed', ok: true }), '');
+
+  // 4. Bridge integration: runtime thinking -> tool.step -> patched completion -> writing reply
+  const omb = await startMockOmb([{ id: 'b1', name: 'MausBot', threadId: 't1', chiefOfStaff: true }]);
+  const sent: SentImItem[] = [];
+  const transport = makeIm(sent);
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omb-ux-runtime-'));
+  const bridge = new OpenMausBotBridge({
+    client: new OpenMausBotClient({ baseUrl: omb.baseUrl }),
+    transport,
+    dataDir,
+    progressDelayMs: 25,
+    progressIntervalMs: 45,
+    maxProgressUpdates: 5,
+  });
+
+  try {
+    await bridge.start();
+    omb.setScenario(({ reqMsg, threadId, messages, jobs, broadcast, nextId }) => {
+      broadcast({
+        kind: 'runtime',
+        threadId,
+        event: { type: 'item.started', threadId, itemId: 'r1', itemType: 'reasoning' },
+      });
+
+      const toolMsgId = nextId();
+      setTimeout(() => {
+        const act = {
+          id: toolMsgId,
+          role: 'bot',
+          kind: 'activity',
+          threadId,
+          requestMessageId: reqMsg.id,
+          tool: {
+            name: 'cd d:\\Projects\\happy-bot && powershell.exe -Command "npm run verify"',
+            spoken: 'running powershell -Command npm run verify',
+            step: { activity: 'command', target: 'npm run verify' },
+          },
+        };
+        messages.push(act);
+        broadcast({ kind: 'message', threadId, message: act });
+      }, 65);
+
+      setTimeout(() => {
+        const patched = {
+          id: toolMsgId,
+          role: 'bot',
+          kind: 'activity',
+          threadId,
+          requestMessageId: reqMsg.id,
+          tool: {
+            name: 'cd d:\\Projects\\happy-bot && powershell.exe -Command "npm run verify"',
+            ok: true,
+          },
+        };
+        broadcast({ kind: 'message.patch', threadId, message: patched });
+        broadcast({
+          kind: 'runtime',
+          threadId,
+          event: { type: 'content.delta', threadId, streamKind: 'assistant_text' },
+        });
+      }, 125);
+
+      setTimeout(() => {
+        const fin = { id: nextId(), role: 'bot', kind: 'text', threadId, requestMessageId: reqMsg.id, text: '验证通过。', turnTerminal: true };
+        messages.push(fin);
+        jobs.set(threadId, { state: 'completed', version: `v_${reqMsg.id}`, needsInput: [] });
+        broadcast({ kind: 'message', threadId, message: fin });
+      }, 210);
+    });
+
+    await transport.emitUser('@bot 跑一下验证');
+    await until(() => sent.some((m) => m.text.includes('验证通过')));
+
+    const progressTexts = sent.map((m) => m.text);
+    assert.ok(progressTexts.some((t) => /💭 思考中…（已 \d+秒）/.test(t)), `应推送思考中进度: ${JSON.stringify(progressTexts)}`);
+    assert.ok(progressTexts.some((t) => /⚙️ 正在运行 npm run verify…（已 \d+秒）/.test(t)), `应推送短目标进度: ${JSON.stringify(progressTexts)}`);
+    assert.ok(progressTexts.some((t) => /✍️ 正在撰写回复…（已 \d+秒）/.test(t)), `应切换到撰写回复进度: ${JSON.stringify(progressTexts)}`);
+    assert.equal(progressTexts.some((t) => t.includes('正在调用') || t.includes('happy-bot') || t.includes('powershell.exe')), false, '任何进度消息不得泄漏路径或原始命令');
   } finally {
     await bridge.stop();
     await omb.close();

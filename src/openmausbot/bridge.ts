@@ -89,7 +89,6 @@ export class OpenMausBotBridge {
   outboundBufferMax: number;
   outboundBufferTtlMs: number;
   resultChars: number;
-  softSplitChars: number;
   longReplyFormat: LongReplyFormat;
   followUpWindowMs: number;
   hideChiefPrefix: boolean;
@@ -220,7 +219,6 @@ export class OpenMausBotBridge {
     outboundBufferMax = 30,
     outboundBufferTtlMs = 5 * 60_000,
     resultChars = 1500,
-    softSplitChars,
     longReplyFormat = 'auto',
     followUpWindowMs = 120_000,
     hideChiefPrefix = false,
@@ -271,9 +269,6 @@ export class OpenMausBotBridge {
     this.outboundBufferMax = outboundBufferMax;
     this.outboundBufferTtlMs = outboundBufferTtlMs;
     this.resultChars = resultChars;
-    this.softSplitChars = softSplitChars !== undefined
-      ? Number(softSplitChars)
-      : (this.resultChars >= 1000 ? 2800 : this.resultChars);
     this.longReplyFormat = (['auto', 'html', 'md', 'both'].includes(String(longReplyFormat)) ? longReplyFormat : 'auto') as LongReplyFormat;
     this.followUpWindowMs = followUpWindowMs;
     this.hideChiefPrefix = hideChiefPrefix;
@@ -529,13 +524,6 @@ export class OpenMausBotBridge {
   effectiveResultChars(): number {
     const maxChars = Number(this.channelCaps()?.maxChars ?? 0);
     return maxChars > 0 ? Math.min(this.resultChars, maxChars) : this.resultChars;
-  }
-
-  effectiveSoftSplitChars(): number {
-    const maxChars = Number(this.channelCaps()?.maxChars ?? 0);
-    const effRes = this.effectiveResultChars();
-    if (maxChars > 0) return Math.min(this.softSplitChars, maxChars);
-    return Math.max(effRes, this.softSplitChars);
   }
 
   supportsFiles(): boolean {

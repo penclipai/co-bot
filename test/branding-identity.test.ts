@@ -175,7 +175,6 @@ test('Brand isolation: zero MausBot/OpenMausBot leaks across all user-facing rep
     transport: tr.transport,
     dataDir: tmpDir,
     resultChars: 120,
-    softSplitChars: 120,
     hideChiefPrefix: false,
     turnStallMs: 0,
     now: () => nowMs,

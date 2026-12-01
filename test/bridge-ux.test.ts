@@ -25,7 +25,6 @@ test('UX Batch 1: immediate intermediate text without duplication, Chinese progr
     transport,
     dataDir,
     resultChars: 90,
-    softSplitChars: 170,
     hideChiefPrefix: false,
     progressDelayMs: 50,
     progressIntervalMs: 60,
@@ -148,12 +147,12 @@ test('UX Batch 1: immediate intermediate text without duplication, Chinese progr
     assert.ok(fallbackWidgetMsg, 'text 为空的 kind=widget 应从 widget.root 提取兜底标题');
     assert.equal(fallbackWidgetMsg?.actions?.length, 2, 'text 为空的 widget 也应投递按钮 actions');
 
-    const beforeSoft = sent.length;
+    const beforeTwoTier = sent.length;
     omb.setScenario(({ reqMsg, threadId, messages, jobs, broadcast, nextId }) => {
       setTimeout(() => {
         const text = String(reqMsg.text || '').includes('超长')
           ? `${'超长段落A。'.repeat(18)}\n\n${'超长段落B。'.repeat(18)}`
-          : `${'第一段内容。'.repeat(9)}\n\n${'第二段内容。'.repeat(9)}`;
+          : '短回答不超过阈值。';
         const fin = { id: nextId(), role: 'bot', kind: 'text', threadId, requestMessageId: reqMsg.id, text, turnTerminal: true };
         messages.push(fin);
         jobs.set(threadId, { state: 'completed', version: `v_${reqMsg.id}`, needsInput: [] });
@@ -161,15 +160,14 @@ test('UX Batch 1: immediate intermediate text without duplication, Chinese progr
       }, 15);
     });
 
-    await transport.emitUser('@bot 发中等长回答');
-    await until(() => sent.length === beforeSoft + 2);
-    assert.match(sent[beforeSoft].text, /^🤖 \*\*\[bot\]\*\* \(1\/2\)/, '软拆分首条应携带 (1/2) Bot 徽章');
-    assert.match(sent[beforeSoft + 1].text, /^🤖 \*\*\[bot\]\*\* \(2\/2\)/, '软拆分次条应携带 (2/2) Bot 徽章');
-    assert.equal(filesSent.length, 0, '软拆分区间内不应生成 .md 附件');
+    await transport.emitUser('@bot 发短回答');
+    await until(() => sent.some((m, i) => i >= beforeTwoTier && m.text.includes('短回答不超过阈值')));
+    assert.equal(filesSent.length, 0, '阈值内短回答应单条直发且不生成附件');
 
     await transport.emitUser('@bot 发超长回答');
     await until(() => filesSent.length === 1);
     assert.match(sent.at(-1)!.text, /完整回复见下一条附件/);
+    assert.equal(sent.some((m, i) => i >= beforeTwoTier && m.text.includes('(1/2)')), false, '去掉软拆分后不应再拆成 (1/2) 多气泡');
   } finally {
     await bridge.stop();
     await omb.close();
