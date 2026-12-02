@@ -209,7 +209,9 @@ export function createTurnTracker(
     return buckets;
   };
 
-  const flushIntermediates = ({ allowOverCap = false }: { allowOverCap?: boolean } = {}): void => {
+  const flushIntermediates = (
+    { allowOverCap = false, rescheduleProgress = true }: { allowOverCap?: boolean; rescheduleProgress?: boolean } = {},
+  ): void => {
     if (intermediateTimer) {
       clearTimeout(intermediateTimer);
       intermediateTimer = null;
@@ -257,6 +259,9 @@ export function createTurnTracker(
         chatCtx,
       })).catch(() => {});
     }
+    if (rescheduleProgress && !settled && !waitingForInput) {
+      scheduleProgress();
+    }
   };
 
   const pushProgress = async (force = false): Promise<void> => {
@@ -266,8 +271,14 @@ export function createTurnTracker(
     if (repeatedActivity && !lastProgressAt) return;
     const now = bridge.now();
     if (!force && now - startedAt < bridge.progressDelayMs) return;
-    if (lastProgressAt && now - lastProgressAt < bridge.progressIntervalMs) return;
-    if (lastHumanTextAt && now - lastHumanTextAt < bridge.progressDelayMs) return;
+    if (lastProgressAt && now - lastProgressAt < bridge.progressIntervalMs) {
+      if (!settled && !waitingForInput) scheduleProgress();
+      return;
+    }
+    if (lastHumanTextAt && now - lastHumanTextAt < bridge.progressDelayMs) {
+      if (!settled && !waitingForInput) scheduleProgress();
+      return;
+    }
     lastProgressAt = now;
     lastSentActivity = latestActivity;
     progressCount += 1;
@@ -782,7 +793,7 @@ export function createTurnTracker(
         return true;
       }
       if (messageNeedsInput(msg)) {
-        flushIntermediates({ allowOverCap: true });
+        flushIntermediates({ allowOverCap: true, rescheduleProgress: false });
         enqueueEmit(() => emitCard(botId, botName, threadId, msg, { isGroup, chatCtx })).catch(() => {});
         return true;
       }
@@ -832,7 +843,7 @@ export function createTurnTracker(
           }
           if (restPending.length) {
             pendingIntermediates.push(...restPending);
-            flushIntermediates({ allowOverCap: true });
+            flushIntermediates({ allowOverCap: true, rescheduleProgress: false });
           } else if (intermediateTimer) {
             clearTimeout(intermediateTimer);
             intermediateTimer = null;

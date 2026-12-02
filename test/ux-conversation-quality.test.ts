@@ -508,3 +508,55 @@ test('UX regression: tool.step short targets, path/command fallback sanitization
     await omb.close();
   }
 });
+
+test('UX regression: flushIntermediates reschedules progress timer when tool activity arrived before coalesce flush', async () => {
+  const omb = await startMockOmb([{ id: 'b1', name: 'MausBot', threadId: 't1', chiefOfStaff: true }]);
+  const sent: SentImItem[] = [];
+  const transport = makeIm(sent);
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omb-ux-flush-resched-'));
+  const bridge = new OpenMausBotBridge({
+    client: new OpenMausBotClient({ baseUrl: omb.baseUrl }),
+    transport,
+    dataDir,
+    progressDelayMs: 65,
+    progressIntervalMs: 55,
+    maxProgressUpdates: 2,
+    intermediateCoalesceMs: 30,
+    maxIntermediateBubbles: 1,
+  });
+
+  try {
+    await bridge.start();
+    omb.setScenario(({ reqMsg, threadId, messages, jobs, broadcast, nextId }) => {
+      const mid1 = { id: nextId(), role: 'bot', kind: 'text', threadId, requestMessageId: reqMsg.id, text: '先看一下问题。', turnTerminal: false };
+      messages.push(mid1);
+      broadcast({ kind: 'message', threadId, message: mid1 });
+
+      // Tool activity arrives while intermediate coalesce timer (30ms) is pending and progress timer (65ms) is later
+      setTimeout(() => {
+        const act1 = { id: nextId(), role: 'bot', kind: 'activity', threadId, requestMessageId: reqMsg.id, tool: { name: 'bash', spoken: 'git status' } };
+        messages.push(act1);
+        broadcast({ kind: 'message', threadId, message: act1 });
+      }, 10);
+
+      setTimeout(() => {
+        const fin = { id: nextId(), role: 'bot', kind: 'text', threadId, requestMessageId: reqMsg.id, text: '最终结论：已完成检查。', turnTerminal: true };
+        messages.push(fin);
+        jobs.set(threadId, { state: 'completed', version: `v_${reqMsg.id}`, needsInput: [] });
+        broadcast({ kind: 'message', threadId, message: fin });
+      }, 320);
+    });
+
+    await transport.emitUser('@bot 验证竞态进度恢复');
+    await until(() => sent.some((m) => m.text.includes('最终结论：已完成检查')));
+
+    const midIdx = sent.findIndex((m) => m.text.includes('先看一下问题'));
+    const pingIdx = sent.findIndex((m) => m.text.includes('正在执行命令'));
+    assert.ok(midIdx >= 0, '应发出合并后的中间气泡');
+    assert.ok(pingIdx > midIdx, `flushIntermediates 清除旧 timer 后仍应在中间气泡之后补发首次工具进度: ${JSON.stringify(sent.map((m) => m.text))}`);
+    assert.ok(sent.some((m) => m.text.includes('⏳ 仍在处理中')), '首次工具进度补发后应继续按间隔发送心跳');
+  } finally {
+    await bridge.stop();
+    await omb.close();
+  }
+});
